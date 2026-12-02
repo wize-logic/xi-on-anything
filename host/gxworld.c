@@ -154,17 +154,13 @@ enum {
 };
 
 enum { WHY_KIND, WHY_ANIM, WHY_DOUBLE, WHY_DEVICE, WHY_PAUSED, WHY_COUNT };
-static const char *const WHY[WHY_COUNT] = { "kind", "animation", "double draw",
-					    "device", "paused" };
 
 static int g_mode; /* FFXI_GX_WORLD */
 static int g_dry; /* FFXI_GX_WORLD_DRY */
-static int g_log; /* FFXI_GX_WORLD_LOG */
 static int g_ready; /* armed */
 static int g_paused;
 /* zonecull: a submesh whose gxzone box is outside the view frustum not drawn */
 static int g_cull;
-static uint32_t g_frame;
 
 static struct {
 	uint32_t picks, taken, left[WHY_COUNT], subs, draws, nodraw;
@@ -199,6 +195,11 @@ static int env_int(const char *k, int def)
 #endif
 
 #ifdef HAVE_GXWORLD
+static const char *const WHY[WHY_COUNT] = { "kind", "animation", "double draw",
+					    "device", "paused" };
+static int g_log; /* FFXI_GX_WORLD_LOG */
+static uint32_t g_frame;
+
 static inline float u2f(uint32_t u)
 {
 	float f;
@@ -1184,9 +1185,11 @@ void gxworld_setup(void)
 	g_mode = env_int("FFXI_GX_WORLD", 0);
 #endif
 	g_dry = env_int("FFXI_GX_WORLD_DRY", 0);
+#ifdef HAVE_GXWORLD
 	g_log = env_int("FFXI_GX_WORLD_LOG", 0);
 	g_lodlog = env_int("FFXI_LODLOG", 0) != 0;
 	memset(&g_lv, 0, sizeof(g_lv));
+#endif
 	g_cull = env_int("FFXI_GX_ZONECULL", 0) != 0;
 	if (!g_mode && !g_dry)
 		return;
@@ -1255,12 +1258,11 @@ int gxworld_cull_get(void)
 
 void gxworld_frame(void)
 {
+#ifdef HAVE_GXWORLD
 	if (!g_ready)
 		return;
-#ifdef HAVE_GXWORLD
 	if (g_dry)
 		dry_finish(0);
-#endif
 	++g_frame;
 	uint64_t now = rt_monotonic_ns();
 
@@ -1315,4 +1317,5 @@ void gxworld_frame(void)
 #endif
 	memset(&g_n, 0, sizeof(g_n));
 	g_n.since = now;
+#endif
 }

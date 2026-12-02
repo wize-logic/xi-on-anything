@@ -768,7 +768,6 @@ def translate():
     """
     try:
         import build  # pylint: disable=import-outside-toplevel
-        import build_posix as bp  # pylint: disable=import-outside-toplevel
     except ImportError as e:
         raise SystemExit(f'translate: {e}; use the Python the desktop build '
                          'uses') from e
@@ -778,9 +777,9 @@ def translate():
     os.environ['XI_TRANSLATE_WII'] = '1'
     build.write_build_h()
     build.recomp(GEN_ALL, ['--all'])
-    bp.run([
+    build.run([
         sys.executable, 'recomp/recomp.py', '--meta', build.FFXI_META,
-        '--image', bp.GEN_FFXI_IMAGE, '--retail', build.FFXI_RETAIL, '--module',
+        '--image', build.FFXI_IMAGE, '--retail', build.FFXI_RETAIL, '--module',
         'ffxi', '--out', GEN_FFXI, '--all'
     ])
 
