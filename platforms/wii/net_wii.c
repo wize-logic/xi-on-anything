@@ -21,6 +21,13 @@
 #define SOCKS 256
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
+/* IOS has no signals and rejects MSG_NOSIGNAL. */
+#if defined(MSG_NOSIGNAL)
+#define IOS_SEND_STRIP_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
+#else
+#define IOS_SEND_STRIP_FLAGS MSG_DONTWAIT
+#endif
+
 #define g_ios xi_ios_lock
 static struct {
 	uint8_t used, nonblock, has_peer;
@@ -253,7 +260,8 @@ ssize_t ni_send(int s, const void *buf, size_t n, int flags)
 {
 	for (;;) {
 		pthread_mutex_lock(&g_ios);
-		int r = net_send(s, buf, (s32)n, (u32)(flags & ~MSG_DONTWAIT));
+		int r = net_send(s, buf, (s32)n,
+				 (u32)(flags & ~IOS_SEND_STRIP_FLAGS));
 
 		pthread_mutex_unlock(&g_ios);
 		if (r >= 0)
@@ -357,7 +365,8 @@ ssize_t ni_sendto(int s, const void *buf, size_t n, int flags,
 	}
 	for (;;) {
 		pthread_mutex_lock(&g_ios);
-		int r = net_sendto(s, buf, (s32)n, (u32)(flags & ~MSG_DONTWAIT),
+		int r = net_sendto(s, buf, (s32)n,
+				   (u32)(flags & ~IOS_SEND_STRIP_FLAGS),
 				   (struct sockaddr *)a, len);
 		pthread_mutex_unlock(&g_ios);
 		if (r >= 0)
