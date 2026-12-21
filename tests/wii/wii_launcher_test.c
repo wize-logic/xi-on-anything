@@ -39,9 +39,10 @@ static void settings(void)
 	xi_ls_parse(
 		&s,
 		"# a comment\r\nserver = custom\r\nhost= my.server.net\x20\nuser=Shantotto\npassword= pa ss\x20\n"
-		"remember_password=1\nwidescreen=16:9\ngame=usb:/xi/FINAL FANTASY XI\nupdate_channel=stable\n"
+		"remember_password=1\nwidescreen=16:9\nfps_counter=1\ngame=usb:/xi/FINAL FANTASY XI\nupdate_channel=stable\n"
 		"; another\nnot a line\nupdate_seen=3\n");
-	CHECK(s.server == XI_LS_CUSTOM && s.remember && s.wide == XI_LW_169);
+	CHECK(s.server == XI_LS_CUSTOM && s.remember && s.wide == XI_LW_169 &&
+	      s.fps);
 	STREQ(s.host, "my.server.net");
 	STREQ(xi_ls_host(&s), "my.server.net");
 	STREQ(s.user, "Shantotto");
@@ -139,6 +140,10 @@ static void args(void)
 	n = xi_ls_args(&s, NULL, argv, 16, buf, sizeof(buf));
 	CHECK(n == 11 && !strcmp(argv[10], "FFXI_WII_WIDESCREEN=1") &&
 	      !strcmp(argv[5], "10.0.0.2"));
+	s.fps = 1;
+	n = xi_ls_args(&s, NULL, argv, 16, buf, sizeof(buf));
+	CHECK(n == 12 && !strcmp(argv[11], "FFXI_FPS=1"));
+	s.fps = 0;
 	CHECK(xi_ls_args(&s, NULL, argv, 4, buf, sizeof(buf)) == -1);
 	CHECK(xi_ls_args(&s, NULL, argv, 16, buf, 20) == -1);
 
@@ -462,6 +467,14 @@ static void menu(void)
 	xi_l_step(&l, XI_LI_LEFT, 0, 0, 0);
 	CHECK(l.s.wide == XI_LW_169);
 
+	/* the FPS counter flips with A, Left or Right */
+	go(&l, XI_LR_FPS);
+	CHECK(!l.s.fps);
+	xi_l_step(&l, XI_LI_A, 0, 0, 0);
+	CHECK(l.s.fps);
+	xi_l_step(&l, XI_LI_LEFT, 0, 0, 0);
+	CHECK(!l.s.fps);
+
 	/* the game folder: sd: and usb: only when usb: is mounted */
 	go(&l, XI_LR_GAME);
 	xi_l_step(&l, XI_LI_RIGHT, 0, 0, 0);
@@ -522,7 +535,7 @@ static void menu(void)
 	      XI_LA_NONE);
 	CHECK(l.cursor == XI_LR_GAME);
 	CHECK(xi_l_step(&l, XI_LI_A, 1, XI_LM_X0 + 10,
-			XI_LM_TOP + XI_LR_EXIT * XI_LM_PITCH + 25) ==
+			XI_LM_TOP + XI_LR_EXIT * XI_LM_PITCH + 20) ==
 	      XI_LA_EXIT);
 	/* the pointer on a disabled row leaves the cursor */
 	l.s.server = XI_LS_HORIZON;

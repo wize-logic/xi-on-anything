@@ -165,6 +165,7 @@ kept.
   lobby says "Valid content ID not found".
 - **Account name**, **Password**, **Remember password** (off by default).
 - **Widescreen**: follow Wii Settings, always 4:3, or always 16:9.
+- **FPS counter**: shows the frame rate in the game's top-right corner.
 - **Game folder**: `sd:/xi/FINAL FANTASY XI` by default. Left and Right swap `sd:/` and `usb:/`.
 - **Check for updates** fetches HorizonXI's game updates on the console (below).
 - **Exit** goes back to the loader.

@@ -91,6 +91,8 @@ void xi_ls_parse(struct XiLSettings *s, const char *text)
 			s->wide = !strcmp(val, "4:3")  ? XI_LW_43 :
 				  !strcmp(val, "16:9") ? XI_LW_169 :
 							 XI_LW_FOLLOW;
+		else if (!strcmp(key, "fps_counter"))
+			s->fps = is_on(val);
 		else if (!strcmp(key, "game")) {
 			if (val[0])
 				set(s->game, sizeof(s->game), val);
@@ -121,6 +123,7 @@ size_t xi_ls_write(const struct XiLSettings *s, char *out, size_t cap)
 		PUT("password=%s\n", s->pass);
 	PUT("widescreen=%s\n",
 	    wide[s->wide >= 0 && s->wide <= 2 ? s->wide : 0]);
+	PUT("fps_counter=%d\n", s->fps ? 1 : 0);
 	PUT("game=%s\n", s->game);
 	if (s->data_dir[0])
 		PUT("data_dir=%s\n", s->data_dir);
@@ -170,7 +173,7 @@ int xi_ls_args(const struct XiLSettings *s, const char *reg_final,
 	char data[XI_L_PATH];
 
 	xi_ls_data_dir(s, data, sizeof(data));
-	const char *want[14];
+	const char *want[15];
 	int k = 0;
 
 	want[k++] = "--game";
@@ -196,6 +199,8 @@ int xi_ls_args(const struct XiLSettings *s, const char *reg_final,
 	if (s->wide == XI_LW_43 || s->wide == XI_LW_169)
 		want[k++] = s->wide == XI_LW_43 ? "FFXI_WII_WIDESCREEN=0" :
 						  "FFXI_WII_WIDESCREEN=1";
+	if (s->fps)
+		want[k++] = "FFXI_FPS=1";
 	if (k > max)
 		return -1;
 	size_t at = 0;
@@ -425,6 +430,7 @@ static const char *const g_labels[XI_LR_COUNT] = {
 	"Password",
 	"Remember password",
 	"Widescreen",
+	"FPS counter",
 	"Game folder",
 	"Check for updates",
 	"Exit to the loader",
@@ -470,6 +476,9 @@ void xi_l_row_value(const struct XiLauncher *l, int row, char *out, size_t cap)
 		break;
 	case XI_LR_WIDE:
 		set(out, cap, wide[s->wide >= 0 && s->wide <= 2 ? s->wide : 0]);
+		break;
+	case XI_LR_FPS:
+		set(out, cap, s->fps ? "On" : "Off");
 		break;
 	case XI_LR_GAME:
 		set(out, cap, s->game);
@@ -617,6 +626,9 @@ static void change(struct XiLauncher *l, int row, int step)
 		break;
 	case XI_LR_WIDE:
 		s->wide = (s->wide + 3 + step) % 3;
+		break;
+	case XI_LR_FPS:
+		s->fps = !s->fps;
 		break;
 	case XI_LR_GAME: {
 		char was[XI_L_PATH];

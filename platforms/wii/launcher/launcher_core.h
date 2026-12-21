@@ -38,6 +38,7 @@ struct XiLSettings {
 	/* 0, the default, never writes the password to the card. */
 	int remember;
 	int wide; /* XI_LW_* */
+	int fps; /* the game's frame-rate counter, FFXI_FPS=1 */
 	char host[XI_L_PATH];
 	char user[XI_L_NAME];
 	char pass[XI_L_NAME];
@@ -64,8 +65,8 @@ void xi_ls_reg_path(const struct XiLSettings *s, char *out, size_t cap);
  * The game's arguments as a network boot gives them: --game, --data-dir,
  * --reg-final (only when reg_final is not NULL, so the caller has seen the
  * file), --server, --user, --pass, then FFXI_WII_WIDESCREEN=0 or 1 unless
- * Wii Settings decide. The pointers point into buf. Returns their number,
- * or -1 if buf or argv is too small.
+ * Wii Settings decide, and FFXI_FPS=1 when the counter is on. The pointers
+ * point into buf. Returns their number, or -1 if buf or argv is too small.
  */
 int xi_ls_args(const struct XiLSettings *s, const char *reg_final,
 	       const char **argv, int max, char *buf, size_t cap);
@@ -170,6 +171,7 @@ enum {
 	XI_LR_PASS,
 	XI_LR_REMEMBER,
 	XI_LR_WIDE,
+	XI_LR_FPS,
 	XI_LR_GAME,
 	XI_LR_UPDATE, /* disabled when the updater is not linked */
 	XI_LR_EXIT,
@@ -205,8 +207,8 @@ extern const char *const xi_lk_special_names[XI_LK_SPECIALS];
  * The screen's layout in the launcher's 640 x 480 column. launcher_wii.c
  * draws at these, and the pointer hits them.
  */
-#define XI_LM_TOP 104 /* the menu's first row */
-#define XI_LM_PITCH 30 /* its rows' spacing */
+#define XI_LM_TOP 96 /* the menu's first row */
+#define XI_LM_PITCH 28 /* its rows' spacing */
 #define XI_LM_X0 40
 #define XI_LM_X1 600
 #define XI_LK_X 45 /* the keyboard's keys */

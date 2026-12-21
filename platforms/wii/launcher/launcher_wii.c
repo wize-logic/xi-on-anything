@@ -375,6 +375,7 @@ static void draw_menu(const struct XiLauncher *l, int game_found)
 	xl_text_fit(36, 414, game_found ? XL_GREY : XL_RED, line, 568, 0);
 	xl_frame_end(l->cursor == XI_LR_SERVER || l->cursor == XI_LR_REMEMBER ||
 				     l->cursor == XI_LR_WIDE ||
+				     l->cursor == XI_LR_FPS ||
 				     (l->cursor == XI_LR_GAME && l->have_usb) ?
 			     "A: Choose    Left / Right: Change    HOME: Exit" :
 			     "A: Choose    HOME: Exit");

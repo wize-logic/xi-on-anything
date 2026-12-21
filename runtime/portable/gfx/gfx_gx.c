@@ -25,6 +25,7 @@
  *
  * FFXI_WII_GFX=0 draws nothing and leaves the screen to the text console.
  * FFXI_GX_LOG=1 logs a line every two seconds.
+ * FFXI_FPS=1 shows the frame rate (the launcher's FPS counter setting).
  */
 #include <math.h>
 #include <stddef.h>
@@ -8377,6 +8378,101 @@ static void z4_log(uint64_t now, uint64_t since, struct GxZone4Clock c0,
 }
 
 /* --- present */
+#if defined(__wii__)
+/*
+ * --- frame-rate counter
+ *
+ * Presents in the last half second, in the other back ends' 5x7 font, at the
+ * top right inside the TV's safe area. Each run of lit pixels is a clear.
+ */
+static void fps_draw(void)
+{
+	static const uint8_t font[13][7] = {
+		{ 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
+		{ 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
+		{ 0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F },
+		{ 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E },
+		{ 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
+		{ 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
+		{ 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
+		{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
+		{ 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
+		{ 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
+		{ 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 },
+		{ 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 },
+		{ 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E }, /* F P S */
+	};
+	static uint64_t since;
+	static uint32_t frames;
+	static int shown = -1;
+	static char text[8] = "-- FPS";
+	int32_t r[7 * 7 * 3][4];
+	uint32_t n = 0;
+	uint64_t now = gfx_now_ns();
+
+	if (shown < 0) {
+		const char *e = getenv("FFXI_FPS");
+
+		shown = e && e[0] == '1';
+	}
+	if (!shown)
+		return;
+	if (!since)
+		since = now;
+	++frames;
+	if (now - since >= 500000000ull) {
+		double fps = frames * 1e9 / (double)(now - since);
+
+		snprintf(text, sizeof(text), "%.0f FPS", fps < 999 ? fps : 999);
+		since = now;
+		frames = 0;
+	}
+	if (!g_bb || g_target != g_bb || !use_target())
+		return;
+
+	const int32_t k = g_bb->h >= 400 ? 2 : 1;
+	const int32_t len = (int32_t)strlen(text);
+	const int32_t bw = (6 * len + 3) * k, bh = 11 * k;
+	const int32_t x0 = (int32_t)g_bb->w - 32 - bw, y0 = 24;
+	const int32_t box[1][4] = { { x0, y0, x0 + bw, y0 + bh } };
+	WlD3d8Viewport old, full = { 0, 0, g_bb->w, g_bb->h, 0.0f, 1.0f };
+
+	for (int32_t i = 0; i < len; ++i) {
+		const char c = text[i];
+		const int g = c >= '0' && c <= '9' ? c - '0' :
+			      c == 'F'		   ? 10 :
+			      c == 'P'		   ? 11 :
+			      c == 'S'		   ? 12 :
+						     -1;
+
+		for (int32_t y = 0; g >= 0 && y < 7; ++y)
+			for (int32_t x = 0; x < 5;) {
+				int32_t w = 0;
+
+				while (x + w < 5 &&
+				       font[g][y] >> (4 - x - w) & 1)
+					++w;
+				if (!w) {
+					++x;
+					continue;
+				}
+				r[n][0] = x0 + (2 + 6 * i + x) * k;
+				r[n][1] = y0 + (2 + y) * k;
+				r[n][2] = r[n][0] + w * k;
+				r[n][3] = r[n][1] + k;
+				++n;
+				x += w;
+			}
+	}
+	wl_d3d8_get_viewport(g_dev, &old);
+	wl_d3d8_set_viewport(g_dev, &full);
+	wl_d3d8_clear(g_dev, 1, box, 0xF0, 0xFF000000u, 0.0f, 0);
+	wl_d3d8_clear(g_dev, n, (const int32_t (*)[4])r, 0xF0, 0xFFFFD933u,
+		      0.0f, 0);
+	wl_d3d8_set_viewport(g_dev, &old);
+}
+#endif
+
 void gfx_present(GfxTex *backbuffer)
 {
 	if (!g_up)
@@ -8596,6 +8692,7 @@ void gfx_present(GfxTex *backbuffer)
 	if (timing_zone)
 		/* present resets this frame's draws */
 		wl_d3d8_stats(g_dev, &zone_stats);
+	fps_draw();
 #endif
 	const uint64_t shown_at = gfx_tracing ? gfx_now_ns() : 0;
 
