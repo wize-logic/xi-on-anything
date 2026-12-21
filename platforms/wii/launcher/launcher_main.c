@@ -96,6 +96,8 @@ void xl_logf(const char *fmt, ...)
 	if (g_log) {
 		fprintf(g_log, "%s\n", line);
 		fflush(g_log);
+		/* libfat keeps it in its cache, lost if the Wii is reset. */
+		fsync(fileno(g_log));
 	}
 	if (g_console)
 		printf("%s\n", line);
@@ -372,28 +374,55 @@ static const char *start_game(int argc, const char *const *args)
 	return "the jump came back";
 }
 
+static void add_arg(char *a)
+{
+	if (g_argc >= ARGS_MAX)
+		return;
+	g_argv[g_argc++] = a;
+	if (env_arg(a)) {
+		char name[128];
+		size_t len = (size_t)(strchr(a, '=') - a);
+
+		if (len < sizeof(name)) {
+			memcpy(name, a, len);
+			name[len] = 0;
+			setenv(name, a + len + 1, 1);
+		}
+	}
+}
+
 static void read_args(int argc, char **argv)
 {
 	/*
 	 * From the card, argv[0] is the program's path. Sent with wiiload, it
 	 * is the first argument.
 	 */
-	for (int i = 0; i < argc && g_argc < ARGS_MAX; ++i) {
-		if (!argv[i] || !argv[i][0] ||
-		    (i == 0 && argv[i][0] != '-' && !strchr(argv[i], '=')))
-			continue;
-		g_argv[g_argc++] = argv[i];
-		if (env_arg(argv[i])) {
-			char name[128];
-			size_t len = (size_t)(strchr(argv[i], '=') - argv[i]);
+	for (int i = 0; i < argc; ++i)
+		if (argv[i] && argv[i][0] &&
+		    (i > 0 || argv[i][0] == '-' || strchr(argv[i], '=')))
+			add_arg(argv[i]);
+}
 
-			if (len < sizeof(name)) {
-				memcpy(name, argv[i], len);
-				name[len] = 0;
-				setenv(name, argv[i] + len + 1, 1);
-			}
-		}
+/*
+ * launcher.args: one argument a line, read only when there are none.
+ * Dolphin starts a DOL with no arguments.
+ */
+static void read_args_file(void)
+{
+	FILE *f = fopen(XL_DIR "/launcher.args", "r");
+	char line[256];
+
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		size_t n = strlen(line);
+
+		while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+			line[--n] = 0;
+		if (n)
+			add_arg(strdup(line));
 	}
+	fclose(f);
 }
 
 int main(int argc, char **argv)
@@ -414,6 +443,8 @@ int main(int argc, char **argv)
 	int card = fatInitDefault();
 
 	read_args(argc, argv);
+	if (card && !g_argc)
+		read_args_file();
 	if (card) {
 		mkdir("sd:/apps", 0777);
 		mkdir(XL_DIR, 0777);
