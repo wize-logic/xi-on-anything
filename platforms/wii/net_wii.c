@@ -21,6 +21,13 @@
 #define SOCKS 256
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
+/* IOS refuses flags it does not know, and it has no signals. */
+#if defined(MSG_NOSIGNAL)
+#define IOS_DROP (MSG_DONTWAIT | MSG_NOSIGNAL)
+#else
+#define IOS_DROP MSG_DONTWAIT
+#endif
+
 #define g_ios xi_ios_lock
 static struct {
 	uint8_t used, nonblock, has_peer;
@@ -253,7 +260,7 @@ ssize_t ni_send(int s, const void *buf, size_t n, int flags)
 {
 	for (;;) {
 		pthread_mutex_lock(&g_ios);
-		int r = net_send(s, buf, (s32)n, (u32)(flags & ~MSG_DONTWAIT));
+		int r = net_send(s, buf, (s32)n, (u32)(flags & ~IOS_DROP));
 
 		pthread_mutex_unlock(&g_ios);
 		if (r >= 0)
@@ -323,7 +330,7 @@ ssize_t ni_recv(int s, void *buf, size_t n, int flags)
 	}
 	for (;;) {
 		pthread_mutex_lock(&g_ios);
-		int r = net_recv(s, buf, (s32)n, (u32)(flags & ~MSG_DONTWAIT));
+		int r = net_recv(s, buf, (s32)n, (u32)(flags & ~IOS_DROP));
 
 		pthread_mutex_unlock(&g_ios);
 		if (r >= 0)
@@ -357,7 +364,7 @@ ssize_t ni_sendto(int s, const void *buf, size_t n, int flags,
 	}
 	for (;;) {
 		pthread_mutex_lock(&g_ios);
-		int r = net_sendto(s, buf, (s32)n, (u32)(flags & ~MSG_DONTWAIT),
+		int r = net_sendto(s, buf, (s32)n, (u32)(flags & ~IOS_DROP),
 				   (struct sockaddr *)a, len);
 		pthread_mutex_unlock(&g_ios);
 		if (r >= 0)
@@ -384,7 +391,7 @@ ssize_t ni_recvfrom(int s, void *buf, size_t n, int flags, struct sockaddr *a,
 
 		pthread_mutex_lock(&g_ios);
 		int r = net_recvfrom(s, buf, (s32)n,
-				     (u32)(flags & ~MSG_DONTWAIT),
+				     (u32)(flags & ~IOS_DROP),
 				     a && len ? (struct sockaddr *)&from : NULL,
 				     a && len ? &l : NULL);
 		pthread_mutex_unlock(&g_ios);

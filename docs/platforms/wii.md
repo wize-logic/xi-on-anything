@@ -161,6 +161,8 @@ kept.
 
 - **Play** asks for anything missing, then starts the game with your settings.
 - **Server**: HorizonXI (`play.horizonxi.com`) or a custom address.
+  A new HorizonXI account needs a character made in HorizonXI's own launcher first. Without one the
+  lobby says "Valid content ID not found".
 - **Account name**, **Password**, **Remember password** (off by default).
 - **Widescreen**: follow Wii Settings, always 4:3, or always 16:9.
 - **Game folder**: `sd:/xi/FINAL FANTASY XI` by default. Left and Right swap `sd:/` and `usb:/`.
