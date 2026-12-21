@@ -10,7 +10,8 @@
  *
  * Here: the Data heap's size (data_heap), the PS2's adaptive character cap
  * (chars_cap), a heap and resource log (FFXI_HEAP_LOG), the pager's discard of
- * freed blocks (heap_free), the zone-change visitor made safe for discarded
+ * freed blocks (heap_free), the PS2's spill of a Data block into the Elem
+ * heap (heap_spill), the zone-change visitor made safe for discarded
  * pages (mcb_visit), and the pager's region names (FFXI_WII_FAULTMAP). Then
  * resfree.inc, ps2eng.inc, dispobj.inc and gxshadow.inc, which use them.
  * setup_ps2_heap() sets it all up from main().
@@ -334,6 +335,9 @@ static void setup_chars_cap(void)
  * times the cache found nothing to free, and the most characters drawn in a
  * frame against the cap. The heaps are read while the game may allocate: a
  * figure, not an audit.
+ *
+ * FFXI_HEAP_LOG=zone gives the zone-in lines alone. Each line walks every
+ * heap block, which can fault pages in during play.
  */
 #if defined(FFXI_HOOK_HEAP_ALLOC) && defined(FFXI_HOOK_HEAP_ERROR) && \
 	defined(FFXI_HOOK_EVICT_NONE) && defined(FFXI_HEAP_RANGES) && \
@@ -735,6 +739,91 @@ static void setup_heap_free(void)
 #endif
 
 /*
+ * heap_spill: the PS2's EmergencyCreateMcb, its second step. When the Data
+ * heap has no free block big enough, the PS2 takes one from the Elem heap.
+ * The PC client reports 0x7d2 instead, and its cache then waits for ever
+ * when nothing can be freed (a 7.4 MB zone load in a full 28 MB heap).
+ *
+ * The game's two block makers are wrapped: mcb_upper (kind 1) and
+ * mcb_lower (kind 0 and every other heap). Their arguments are (0x20, the
+ * heap's first block, its last block, compacting). The size asked sits in
+ * FFXI_MCB_ASK, which the maker adds and clears. A block may live in any
+ * heap: the game frees it by its neighbours alone, and the zone-change
+ * visitor walks every heap. Compaction moves blocks inside one heap and is
+ * left alone. Elem into Data is not taken: the effects' allocator has its
+ * own fallback. FFXI_HEAP_SPILL=0 turns it off.
+ */
+#if defined(FFXI_WRAP_MCB_UPPER) && defined(FFXI_WRAP_MCB_LOWER) && \
+	defined(FFXI_MCB_ASK) && defined(FFXI_HEAP_RANGES)
+extern GuestFn rt_wrap_mcb_upper, rt_wrap_mcb_lower;
+extern const GuestFn rt_orig_mcb_upper, rt_orig_mcb_lower;
+static uint32_t g_spilled, g_spill_failed;
+
+static void heap_spill(Guest *g, GuestFn *slot, GuestFn orig, GuestFn self,
+		       uint32_t fn)
+{
+	uint32_t ask = rd32(FFXI_MCB_ASK), a[4];
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		a[i] = rt_arg(g, i);
+	rt_wrap_next(slot, orig, self, g);
+	if (g->eax || a[3] || a[1] != rd32(FFXI_HEAP_RANGES))
+		return;
+	/* This call comes back through the wrap, which leaves Elem alone. */
+	wr32(FFXI_MCB_ASK, ask);
+	a[1] = rd32(FFXI_HEAP_RANGES + 8u);
+	a[2] = rd32(FFXI_HEAP_RANGES + 12u);
+	g->eax = guest_call(fn, 4, a);
+	if (g->eax)
+		g_spilled++;
+	else
+		g_spill_failed++;
+	if (g_spilled + g_spill_failed <= 20)
+		fprintf(stderr,
+			"[ps2] the Data heap had no room for %.2f MB: %s (%u to the Elem heap, %u found no room)\n",
+			(ask + a[0]) / 1048576.0,
+			g->eax ? "taken from the Elem heap" :
+				 "the Elem heap had none either",
+			g_spilled, g_spill_failed);
+}
+
+static void mcb_upper_spill(Guest *g)
+{
+	heap_spill(g, &rt_wrap_mcb_upper, rt_orig_mcb_upper, mcb_upper_spill,
+		   FFXI_WRAP_MCB_UPPER);
+}
+
+static void mcb_lower_spill(Guest *g)
+{
+	heap_spill(g, &rt_wrap_mcb_lower, rt_orig_mcb_lower, mcb_lower_spill,
+		   FFXI_WRAP_MCB_LOWER);
+}
+
+static void setup_heap_spill(int capped)
+{
+	const char *e = getenv("FFXI_HEAP_SPILL");
+	int on = e && *e ? strcmp(e, "0") != 0 : capped;
+
+	if (!on)
+		return;
+	RT_WRAP(mcb_upper, RT_ORDER_NORMAL, mcb_upper_spill);
+	RT_WRAP(mcb_lower, RT_ORDER_NORMAL, mcb_lower_spill);
+	fprintf(stderr,
+		"[ps2] a Data block with no room goes to the Elem heap, as on the PS2 (FFXI_HEAP_SPILL=0 off)\n");
+}
+#else
+static void setup_heap_spill(int capped)
+{
+	(void)capped;
+	if (getenv("FFXI_HEAP_SPILL"))
+		fprintf(stderr,
+			"[ps2] build %s has no mcb_upper and mcb_lower wraps: FFXI_HEAP_SPILL does nothing\n",
+			FFXI_BUILD);
+}
+#endif
+
+/*
  * mcb_visit: on a zone change the game visits each in-use block of a heap
  * and calls slot 1 of the vtable in its first dword. The hook sits after the
  * vtable's load into edx: esi is the block's header, [edi] the call's code. A
@@ -1026,19 +1115,22 @@ static void setup_ps2_heap(void)
 			FFXI_BUILD);
 #endif
 	setup_heap_free();
+	setup_heap_spill(capped);
 	setup_mcb_visit();
 #ifdef HAVE_HEAP_LOG
 	{
 		const char *l = getenv("FFXI_HEAP_LOG");
 		double s = l && *l ? atof(l) : 0.0;
 
-		if (s > 0)
+		if (l && !strcmp(l, "zone"))
+			g_heap_log_ms = UINT32_MAX;
+		else if (s > 0)
 			g_heap_log_ms = (uint32_t)(s * 1000.0);
 		/*
 		 * The signs of a Data heap too small are logged as they
 		 * happen whenever its size is not the game's.
 		 */
-		if (s > 0 || capped) {
+		if (g_heap_log_ms || capped) {
 			RT_HOOK(heap_alloc, RT_ORDER_NORMAL, heap_alloc);
 			RT_HOOK(heap_error, RT_ORDER_NORMAL, heap_error);
 			RT_HOOK(evict_none, RT_ORDER_NORMAL, evict_none);

@@ -1088,6 +1088,28 @@ static void boot_note(const char *stage)
 }
 #endif
 
+/*
+ * The game's last OLD_LOGS logs, kept on the card for a look after play:
+ * host64.log becomes logs/host64.1.log, the oldest is dropped.
+ */
+#define OLD_LOGS 5
+
+static void keep_old_logs(void)
+{
+	char from[160], to[160];
+
+	mkdir(XI_WII_DIR "/logs", 0777);
+	for (int i = OLD_LOGS; i > 1; i--) {
+		snprintf(from, sizeof(from), XI_WII_DIR "/logs/host64.%d.log",
+			 i - 1);
+		snprintf(to, sizeof(to), XI_WII_DIR "/logs/host64.%d.log", i);
+		remove(to);
+		rename(from, to);
+	}
+	remove(XI_WII_DIR "/logs/host64.1.log");
+	rename(XI_WII_DIR "/host64.log", XI_WII_DIR "/logs/host64.1.log");
+}
+
 void xi_wii_start(int argc, char **argv, const char *log_name)
 {
 #if defined(__wii__)
@@ -1159,6 +1181,8 @@ void xi_wii_start(int argc, char **argv, const char *log_name)
 #endif
 		char path[160];
 
+		if (!strcmp(log_name, "host64"))
+			keep_old_logs();
 		snprintf(path, sizeof(path), XI_WII_DIR "/%s.log", log_name);
 		FILE *f = fopen(path, "w");
 

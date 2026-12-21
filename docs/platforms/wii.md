@@ -185,6 +185,13 @@ menu.
 `tools/update_wii_game.sh <card>` (Linux) or `tools\update_wii_game.bat F:\` (Windows). It applies
 the update zips the launcher downloaded, the same way the console does. `--check` only lists them.
 
+**After playing.** The game keeps its last five logs on the card: `host64.log`, then
+`logs/host64.1.log` to `host64.5.log`. Put the card in the PC and run
+`python3 tools/wii_play_report.py --card <card>` for the newest session, or add `--all`. It lists
+each zone with its load time and frame rate, the stalls, memory trouble and how the session ended.
+Zones and frame rate need `FFXI_WII_ZONE_TIME=1` in `meta.xml`, and memory at each zone-in needs
+`FFXI_HEAP_LOG=zone`.
+
 ### Repeated builds with Wiiload
 
 Run `python3 tools/build_wii.py receiver`. Extract

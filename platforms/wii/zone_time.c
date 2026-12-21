@@ -51,6 +51,10 @@ void xi_zone_time_packet(uint16_t id, const uint8_t *packet, size_t len,
 {
 	__atomic_store_n(&visible_zone, 0, __ATOMIC_RELAXED);
 	first_ns = worst_ns = frames = slow = 0;
+	/* The player left the zone: the load starts here. */
+	if (id == 0x00b)
+		rt_log("[zone-out] zone=%d receipt_ms=%llu\n", zone,
+		       (unsigned long long)receipt_ms);
 	if (xi_zone_time_pending)
 		rt_log("[zone-time] visit=%u zone=%d cancelled=%s\n", visit,
 		       zone, id == 0x00a ? "new-zone-in" : "zone-out");
