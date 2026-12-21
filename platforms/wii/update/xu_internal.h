@@ -6,6 +6,16 @@
 
 #include "xiupdate.h"
 
+/*
+ * Closes a socket. On the Wii, close() is newlib's and closes files only:
+ * a socket's number given to it closes whatever file has that number.
+ */
+#if defined(__wii__)
+#define xu_sock_close ni_close
+#else
+#define xu_sock_close close
+#endif
+
 /* Another thread may set the flag at any time. */
 static inline int xu_cancelled(const int *cancel)
 {

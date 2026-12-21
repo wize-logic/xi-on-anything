@@ -435,7 +435,7 @@ static void peer_close(struct Bt *b, struct Peer *p, int fail)
 {
 	drop_piece(b, p);
 	if (p->s >= 0)
-		close(p->s);
+		xu_sock_close(p->s);
 	for (int i = 0; i < b->nknown; ++i)
 		if (b->known[i].a.ip == p->a.ip &&
 		    b->known[i].a.port == p->a.port) {
@@ -815,7 +815,7 @@ static void connect_more(struct Bt *b)
 		memset(p, 0, sizeof(*p));
 		p->rx = (uint8_t *)malloc(RXCAP);
 		if (!p->rx) {
-			close(s);
+			xu_sock_close(s);
 			return;
 		}
 		p->s = s;
@@ -1093,16 +1093,18 @@ int xu_bt_fetch(const struct XuBtCtx *c, char *out_path, size_t outn, char *err,
 			short re = pr > 0 ? pf[i].revents : 0;
 
 			if (p->state == 0) {
-				if (re & (POLLERR | POLLHUP | POLLNVAL))
-					p->state = -1;
-				else if (re & POLLOUT) {
-					int k = xu_tcp_connected(p->s, p->a.ip,
-								 p->a.port);
-					if (k > 0)
-						handshake(b, p);
-					else if (k < 0)
-						p->state = -1;
-				} else if (now - p->since > 10000)
+				/*
+				 * IOS says a connect is done only when asked to
+				 * connect again, not by poll.
+				 */
+				int k = -1;
+
+				if (!(re & POLLNVAL))
+					k = xu_tcp_connected(p->s, p->a.ip,
+							     p->a.port);
+				if (k > 0)
+					handshake(b, p);
+				else if (k < 0 || now - p->since > 10000)
 					p->state = -1;
 			}
 			if (p->state > 0 && (re & POLLOUT))

@@ -202,7 +202,7 @@ static void conn_close(struct Conn *c)
 	}
 #endif
 	if (c->s >= 0)
-		close(c->s);
+		xu_sock_close(c->s);
 	c->s = -1;
 }
 
@@ -221,7 +221,7 @@ int xu_tcp_connect(uint32_t ip, uint16_t port)
 	a.sin_addr.s_addr = htonl(ip);
 	if (connect(s, (struct sockaddr *)&a, sizeof(a)) != 0 &&
 	    errno != EINPROGRESS && errno != EWOULDBLOCK && errno != EAGAIN) {
-		close(s);
+		xu_sock_close(s);
 		return -1;
 	}
 	return s;
@@ -829,7 +829,7 @@ static int udp_trackers(const struct XuMagnet *m, const struct XuAnnounce *a,
 			}
 		}
 	}
-	close(s);
+	xu_sock_close(s);
 	logf_(log, user, "[update] UDP trackers: %d of %d answered, %d peers",
 	      answered, nt, n - start);
 	free(t);
