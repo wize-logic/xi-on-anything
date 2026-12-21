@@ -181,6 +181,10 @@ next run. The installed version is read from `version.json` in or beside the gam
 update writes to the card, so it asks first. `FFXI_WII_UPDATE=check|apply` runs the updater with no
 menu.
 
+**Updating from a PC.** Update the PC with HorizonXI's launcher, put the card in the PC and run
+`tools/update_wii_game.sh <card>` (Linux) or `tools\update_wii_game.bat F:\` (Windows). It applies
+the update zips the launcher downloaded, the same way the console does. `--check` only lists them.
+
 ### Repeated builds with Wiiload
 
 Run `python3 tools/build_wii.py receiver`. Extract
