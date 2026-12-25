@@ -56,3 +56,43 @@ uint32_t gheap_size(uint32_t p); /* ~0u if p is not a live block */
 uint32_t gheap_strdup(const char *s);
 /* A host thread allocates too from now on: the heap takes a lock. */
 void gheap_threaded(void);
+#ifdef FFXI_WII
+/*
+ * The small size classes: their runs, the blocks live now, and since start
+ * the frees and reused blocks, with how many found their page swapped out.
+ * Those touches are the heap's own, not the game's.
+ */
+struct GheapSmall {
+	uint32_t runs, live, live_kb;
+	uint32_t frees, frees_out, reuses, reuses_out, bumps;
+	/* FFXI_WII_GHEAP_OFFPAGE: its host tables, and pages zeroed unread */
+	uint32_t tables_kb, zero_unread;
+};
+void gheap_small(struct GheapSmall *s);
+
+/*
+ * FFXI_WII_HEAPSITES=1: small blocks counted by who asked for them. The heap
+ * shims name the game's return addresses (gheap_site, NULL after the call).
+ * Otherwise the site is the host function that called gheap_alloc.
+ */
+#define GHEAP_CHAIN 6
+struct GheapSite {
+	uint32_t ret[GHEAP_CHAIN], host;
+	uint32_t blocks, bytes; /* made since start */
+	uint32_t live, live_bytes; /* not freed */
+	uint32_t faults, fault_us; /* slow faults in its blocks (gheap_fault) */
+};
+int gheap_sites_on(void);
+void gheap_site(const uint32_t *ret);
+/*
+ * The sites with the most live bytes, or the most fault time, most first.
+ * Returns how many.
+ */
+uint32_t gheap_sites(struct GheapSite *out, uint32_t max, int by_faults);
+/*
+ * A slow fault at ea took us: counted to the site of the small block holding
+ * it. Returns 0 if ea is in no small run, 1 if counted, 2 if the block's tag
+ * was out too or names no site.
+ */
+int gheap_fault(uint32_t ea, uint32_t us);
+#endif

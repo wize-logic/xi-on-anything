@@ -223,6 +223,27 @@ static void sh_HeapDestroy(Guest *g)
 {
 	RET(1, 1);
 }
+#ifdef FFXI_WII
+/* FFXI_WII_HEAPSITES: the game code that asked, from the guest's stack. */
+static void heap_site(Guest *g)
+{
+	uint32_t ret[GHEAP_CHAIN] = { 0 };
+	int n = 0;
+
+	if (!gheap_sites_on())
+		return;
+	for (uint32_t a = g->esp; n < GHEAP_CHAIN && a < g->esp + 1024u;
+	     a += 4) {
+		uint32_t v = rd32(a);
+
+		if (v >= rt_image_lo && v < rt_image_hi &&
+		    (n == 0 || v != ret[n - 1]))
+			ret[n++] = v;
+	}
+	gheap_site(ret);
+}
+#endif
+
 static void sh_HeapAlloc(Guest *g)
 {
 #ifdef FFXI_WII
@@ -230,7 +251,9 @@ static void sh_HeapAlloc(Guest *g)
 
 	/* FFXI_MEM_SITES: who asked. */
 	memsites_enter(g);
+	heap_site(g);
 	p = gheap_alloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0);
+	gheap_site(NULL);
 	memsites_leave();
 	RET(p, 3);
 #else
@@ -262,8 +285,10 @@ static void sh_HeapReAlloc(Guest *g)
 	uint32_t p;
 
 	memsites_enter(g);
+	heap_site(g);
 	p = gheap_realloc(ARG(2), ARG(3), (flags & HEAP_ZERO_MEMORY) != 0,
 			  (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0);
+	gheap_site(NULL);
 	memsites_leave();
 	RET(p, 4);
 #else
@@ -426,9 +451,89 @@ static void sh_DeleteCriticalSection(Guest *g)
 	RET(0, 1);
 }
 
+#if defined(FFXI_WII)
+/*
+ * FFXI_GX_SLOWLOG=1: which locks the game's threads wait for. A line names the
+ * thread that waited, the one with the lock and where the waiter came from.
+ */
+struct LockWait {
+	uint32_t cs, tid, owner, at[3], n, us;
+};
+enum { LOCK_WAITS = 24 };
+static struct LockWait g_lock_wait[LOCK_WAITS];
+
+static void lock_wait_log(void)
+{
+	static uint64_t since;
+	const uint64_t now = rt_monotonic_ns();
+
+	if (now - since < 5000000000ull)
+		return;
+	since = now;
+	for (int k = 0; k < 4; ++k) {
+		struct LockWait *w = g_lock_wait;
+
+		for (int i = 1; i < LOCK_WAITS; ++i)
+			if (g_lock_wait[i].us > w->us)
+				w = &g_lock_wait[i];
+		if (w->us < 5000)
+			break;
+		rt_log("[lockwait] %.1f ms in %u waits: thread %u for %08x of thread %u, from %08x %08x %08x\n",
+		       w->us / 1e3, w->n, w->tid, w->cs, w->owner, w->at[0],
+		       w->at[1], w->at[2]);
+		w->us = 0;
+	}
+	memset(g_lock_wait, 0, sizeof(g_lock_wait));
+}
+
+static void lock_wait_note(Guest *g, uint32_t cs, uint32_t owner, uint64_t ns)
+{
+	const uint32_t tid = gt_self()->tid;
+	uint32_t at[3] = { 0 }, n = 0;
+
+	for (uint32_t i = 2; i < 200 && n < 3; ++i) {
+		const uint32_t a = rd32(g->esp + 4 * i);
+
+		if (a >= 0x10001000u && a < 0x1030f000u)
+			at[n++] = a;
+	}
+	for (int i = 0; i < LOCK_WAITS; ++i) {
+		struct LockWait *w = &g_lock_wait[i];
+
+		if (w->n && (w->cs != cs || w->tid != tid || w->at[0] != at[0]))
+			continue;
+		w->cs = cs;
+		w->tid = tid;
+		w->owner = owner;
+		memcpy(w->at, at, sizeof(at));
+		w->n++;
+		w->us += (uint32_t)(ns / 1000);
+		break;
+	}
+	lock_wait_log();
+}
+
+static int lock_wait_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_GX_SLOWLOG");
+
+		on = e && *e == '1';
+	}
+	return on;
+}
+#endif
+
 static void sh_EnterCriticalSection(Guest *g)
 {
 	uint32_t cs = ARG(0), tid = gt_self()->tid;
+#if defined(FFXI_WII)
+	const uint32_t owner = rd32(cs + 12);
+	const uint64_t t0 =
+		owner && owner != tid && lock_wait_on() ? rt_monotonic_ns() : 0;
+#endif
 	while (!cs_try(cs, tid)) {
 		uint32_t e = g_cs_epoch;
 		g_cs_waiters++;
@@ -437,6 +542,10 @@ static void sh_EnterCriticalSection(Guest *g)
 		gt_lock();
 		g_cs_waiters--;
 	}
+#if defined(FFXI_WII)
+	if (t0)
+		lock_wait_note(g, cs, owner, rt_monotonic_ns() - t0);
+#endif
 	RET(0, 1);
 }
 

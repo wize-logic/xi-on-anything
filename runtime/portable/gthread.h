@@ -44,6 +44,33 @@ int gt_is_game(void);
 void gt_game_sleep_note(uint64_t slept_ns, uint64_t lock_ns);
 void gt_game_sleep_stats(uint32_t *calls, uint32_t *slept_us,
 			 uint32_t *lock_us);
+
+/*
+ * The game loads its files on a thread of its own, which lets go of the lock
+ * at every open, read and close and then waits for it back. The game thread
+ * may keep it 8 ms each time. FFXI_WII_LOADSHARE=1: only 1 ms while such a
+ * thread waits. 2: that on odd zone visits only, to compare within a run.
+ */
+/* Marks the calling thread as one that reads the game's files. */
+void gt_loader(void);
+/*
+ * How many marked threads wait. While any does, each call of the game's into
+ * the host is a place to let it in (FFXI_WII_CALLPOINTS=0: loop ends alone).
+ */
+extern uint32_t gt_loader_wants;
+void gt_call_point(void);
+/* A zone-in: its number since the start (FFXI_WII_LOADSHARE=2). */
+void gt_share_visit(uint32_t visit);
+/*
+ * The marked threads' time since the start, 32-bit: read differences.
+ * held_us is with the lock, free_us between letting go and asking again (I/O
+ * and waits for work). The longest wait starts again at each call.
+ */
+struct GtLoaderStats {
+	uint32_t waits, wait_us, longest_us, held_us, free_us;
+	int share; /* the short turn is on */
+};
+void gt_loader_stats(struct GtLoaderStats *s);
 #endif
 uint64_t
 gt_wait_ns(void); /* the calling thread's time waiting in gt_lock, all along */

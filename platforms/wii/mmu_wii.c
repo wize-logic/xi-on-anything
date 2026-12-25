@@ -36,6 +36,7 @@
 #include "exit_wii.h"
 #include "page_discard.h"
 #include "reuse_dist.h"
+#include "code_stow.h"
 #include "swap_slots.h"
 #if defined(XI_WII_XIWL)
 #include "wl/platform/platform.h"
@@ -114,12 +115,47 @@ static mutex_t g_slow_lock;
 /* the data frame pool */
 static uint8_t *g_frames;
 static uint32_t g_nframes, g_hand;
+/* the frames after these are in MEM1, where the stowed code was */
+static uint32_t g_nmain;
+static uint8_t *g_frames1;
 static uint16_t *g_free; /* free frame numbers, a stack */
 static uint32_t g_nfree;
 static uint16_t *g_frame_of; /* [page] frame + 1, or 0 */
 static uint32_t *g_page_of; /* [frame] page + 1, or 0 */
 static uint8_t *g_flags; /* [page] F_* */
 static uint32_t g_committed[PAGES / 32];
+
+/*
+ * File-backed pages (xi_mmu_file_map). A page with its bit here takes its
+ * contents from a range's file: its first touch reads them, and the clock
+ * drops it unwritten while it is unchanged. The fast path leaves such a page
+ * to the slow path. Bits and ranges change under the slow path's lock, with
+ * interrupts off for the bits. A page belongs to the newest live range over
+ * it, since a map takes its pages from any older one.
+ */
+#define FILE_RANGES 128u
+struct FileRange {
+	uint32_t lo, hi; /* pages */
+	uint32_t live; /* pages still backed by the file */
+	uint32_t seq; /* the map's number: newer ranges own their pages */
+	uint64_t offset; /* the file's offset of page lo */
+	void *h;
+};
+static uint32_t g_file_bits[PAGES / 32];
+static struct FileRange g_file[FILE_RANGES];
+static const struct XiMmuFileOps *g_file_ops;
+static uint32_t g_file_ahead = 32u, g_file_seq;
+/* FFXI_WII_FAULTRING (xi_mmu_faults): guarded by interrupts off */
+#define RING 2048u
+static struct XiMmuFault *g_ring;
+static uint32_t g_ring_head, g_ring_tail, g_ring_lost;
+/* file reads land here: g_stage, or a buffer of g_file_ahead pages if bigger */
+static uint8_t *g_file_stage;
+
+static inline int file_backed(uint32_t page)
+{
+	return (g_file_bits[page >> 5] >> (page & 31)) & 1u;
+}
 
 /* the swap file: 4 KB slots. g_swap and the stack are the old file's. */
 static FILE *g_swap;
@@ -235,8 +271,16 @@ int gt_holds(void);
 #pragma weak gt_is_game
 int gt_is_game(void);
 
-/* the code pool */
+/*
+ * The code pool. The region's bytes are in a file (g_code), in the swap file
+ * (g_stow) or still where the loader put them, every page in its frame.
+ */
+static int g_code_on; /* last to be set: in_code() reads it */
 static FILE *g_code;
+static struct CodeStow g_stow;
+static uint8_t *g_blob;
+static uint32_t g_blob_bytes, g_blob_pool;
+static uint32_t g_blob_room; /* pages between the blob and MEM1's heap */
 static uint32_t g_code_pages;
 static uint8_t *g_cframes;
 static uint32_t g_ncframes, g_chand, g_ncfree;
@@ -476,7 +520,10 @@ static void zero_frame(uint8_t *p)
 
 static inline uint8_t *frame_ptr(uint32_t f)
 {
-	return g_frames + (f - 1u) * XI_MMU_PAGE;
+	uint32_t i = f - 1u;
+
+	return i < g_nmain ? g_frames + i * XI_MMU_PAGE :
+			     g_frames1 + (i - g_nmain) * XI_MMU_PAGE;
 }
 
 static void count_used(void)
@@ -498,7 +545,7 @@ static int fast_map(uint32_t page)
 	uint32_t f = g_frame_of[page];
 
 	if (!f) {
-		if ((g_flags[page] & F_SWAP) || !g_nfree)
+		if ((g_flags[page] & F_SWAP) || !g_nfree || file_backed(page))
 			return 0;
 		f = (uint32_t)g_free[--g_nfree] + 1u;
 		g_frame_of[page] = (uint16_t)f;
@@ -529,7 +576,7 @@ static int code_fast_map(uint32_t cpage)
 
 static int in_code(uint32_t ea)
 {
-	return g_code && ea >= XI_MMU_CODE &&
+	return g_code_on && ea >= XI_MMU_CODE &&
 	       (ea - XI_MMU_CODE) / XI_MMU_PAGE < g_code_pages;
 }
 
@@ -830,6 +877,46 @@ static int kept_io(int out, uint32_t offset, uint8_t *buf, uint32_t bytes)
 	return ok;
 }
 
+/* The range that owns a file-backed page, or NULL. */
+static struct FileRange *file_range(uint32_t page)
+{
+	struct FileRange *best = NULL;
+
+	for (uint32_t i = 0; i < FILE_RANGES; ++i) {
+		struct FileRange *r = &g_file[i];
+
+		if (r->live && page >= r->lo && page < r->hi &&
+		    (!best || r->seq > best->seq))
+			best = r;
+	}
+	return best;
+}
+
+/* The page's contents are its own from now on. Slow path's lock held. */
+static void file_forget(uint32_t page)
+{
+	if (!file_backed(page))
+		return;
+	struct FileRange *r = file_range(page);
+
+	g_file_bits[page >> 5] &= ~(1u << (page & 31));
+	if (r)
+		--r->live;
+}
+
+/* Closes the files of ranges left with no pages. Lock held, interrupts on. */
+static void file_reap(void)
+{
+	for (uint32_t i = 0; i < FILE_RANGES; ++i) {
+		struct FileRange *r = &g_file[i];
+
+		if (!r->live && r->h) {
+			g_file_ops->close(r->h);
+			r->h = NULL;
+		}
+	}
+}
+
 struct Victim {
 	uint32_t page, frame;
 	int dirty, zero;
@@ -993,6 +1080,13 @@ static uint32_t reclaim(void)
 					g_slot[v[i].page] = 0;
 				}
 			}
+		}
+		if (file_backed(v[i].page)) {
+			if (v[i].dirty || v[i].zero) {
+				file_forget(v[i].page);
+				stat_inc(&g_st.file_changed);
+			} else
+				stat_inc(&g_st.file_dropped);
 		}
 		ndirty += v[i].dirty;
 		if (v[i].dirty) {
@@ -1604,6 +1698,86 @@ static void reuse_classify(uint32_t page)
 	}
 }
 
+/* Can page q come in with a file read for another page of range r? */
+static int file_placeable(uint32_t q, const struct FileRange *r)
+{
+	return q < r->hi && file_backed(q) && is_committed(q) &&
+	       !g_frame_of[q] && !(g_flags[q] & (F_SWAP | F_BUSY)) &&
+	       file_range(q) == r;
+}
+
+/*
+ * Fills frame p of a file-backed page from its file, slow path's lock held.
+ * One read brings the next pages of the range too, as many as are out and
+ * have a free frame (FFXI_WII_FILEAHEAD). They are mapped on first touch.
+ */
+static void file_fill(uint32_t page, uint8_t *p, uint32_t ea)
+{
+	struct FileRange *r = file_range(page);
+
+	if (!r)
+		panic("a file-backed page with no file", ea);
+	uint32_t want = 1, n = 1;
+	uint32_t level = IRQ_Disable();
+
+	while (want < g_file_ahead && file_placeable(page + want, r))
+		++want;
+	IRQ_Restore(level);
+	/*
+	 * One card command costs about as much as 8 pages, so free frames for
+	 * the whole read. The victims would go soon anyway.
+	 */
+	for (int tries = 0; tries < 2 && g_nfree < want - 1u; ++tries) {
+		reclaim();
+		stat_inc(&g_st.file_reclaims);
+	}
+	level = IRQ_Disable();
+	while (n < want && n - 1u < g_nfree && file_placeable(page + n, r))
+		++n;
+	IRQ_Restore(level);
+	if (n < want)
+		stat_inc(&g_st.file_short);
+	uint64_t t0 = gettime();
+
+	xi_wii_sd_pager(1);
+	int ok = g_file_ops->read(
+		r->h, r->offset + (uint64_t)(page - r->lo) * XI_MMU_PAGE,
+		g_file_stage, n * XI_MMU_PAGE);
+	xi_wii_sd_pager(0);
+	if (!ok)
+		panicf("a file page read failed (%u pages) at %08x",
+		       (unsigned int)n, (unsigned int)ea);
+	uint64_t ns = ns_since(t0);
+
+	memcpy(p, g_file_stage, XI_MMU_PAGE);
+	for (uint32_t k = 1; k < n; ++k) {
+		uint32_t q = page + k;
+		int got = 0;
+
+		level = IRQ_Disable();
+		if (g_nfree && file_placeable(q, r)) {
+			uint32_t qf = (uint32_t)g_free[--g_nfree] + 1u;
+
+			memcpy(frame_ptr(qf), g_file_stage + k * XI_MMU_PAGE,
+			       XI_MMU_PAGE);
+			g_frame_of[q] = (uint16_t)qf;
+			g_page_of[qf - 1u] = q + 1u;
+			g_flags[q] &= (uint8_t)~F_DIRTY;
+			count_used();
+			got = 1;
+		}
+		IRQ_Restore(level);
+		if (got && g_reuse_on)
+			reuse_forget(&g_reuse, q);
+	}
+	/* the beat must not see half of a 64-bit add */
+	level = IRQ_Disable();
+	stat_add64(&g_st.file_ns, ns);
+	IRQ_Restore(level);
+	stat_inc(&g_st.file_reads);
+	stat_add(&g_st.file_read, n);
+}
+
 static void data_fault(uint32_t ea, int load, uint32_t pc)
 {
 	uint32_t page = ea / XI_MMU_PAGE;
@@ -1899,7 +2073,9 @@ static void data_fault(uint32_t ea, int load, uint32_t pc)
 					stat_inc(&g_st.checked);
 				}
 			}
-		} else
+		} else if (file_backed(page))
+			file_fill(page, p, ea);
+		else
 			zero_frame(p);
 		level = IRQ_Disable();
 		if (freed_check)
@@ -1913,64 +2089,91 @@ static void data_fault(uint32_t ea, int load, uint32_t pc)
 	}
 }
 
+/* A code frame that holds nothing, interrupts off. */
+static uint32_t code_frame(void)
+{
+	if (g_ncfree)
+		return (uint32_t)g_cfree[--g_ncfree] + 1u;
+	/* the clock over the code frames: a victim is just dropped */
+	for (;;) {
+		uint32_t c = g_chand, cp = g_cpage_of[c];
+
+		g_chand = (g_chand + 1u) % g_ncframes;
+		if (!cp)
+			continue;
+		uint32_t vea = XI_MMU_CODE + (cp - 1u) * XI_MMU_PAGE;
+		uint32_t *e = pte_find(vea);
+
+		if (g_hw_ref && e && (pte_rd(&e[1]) & PTE_R)) {
+			pte_wr(&e[1], pte_rd(&e[1]) & ~PTE_R);
+			__asm__ volatile("sync" ::: "memory");
+			tlb_flush(vea);
+			continue;
+		}
+		pte_drop_all(vea);
+		g_cframe_of[cp - 1u] = 0;
+		g_cpage_of[c] = 0;
+		stat_inc(&g_st.code_reclaimed);
+		return c + 1u;
+	}
+}
+
+/* Reads n code pages into the frames f. */
+static int code_read(uint32_t cpage, const uint32_t *f, uint32_t n)
+{
+	if (!g_code) {
+		if (!code_load(&g_stow, cpage, n, g_stage))
+			return 0;
+		for (uint32_t i = 0; i < n; ++i)
+			memcpy(g_cframes + (f[i] - 1u) * XI_MMU_PAGE,
+			       g_stage + i * XI_MMU_PAGE, XI_MMU_PAGE);
+		return 1;
+	}
+	/* code page reads count as the pager's card time too */
+	xi_wii_sd_pager(1);
+	int ok = fseek(g_code, (long)cpage * XI_MMU_PAGE, SEEK_SET) == 0 &&
+		 fread(g_cframes + (f[0] - 1u) * XI_MMU_PAGE, 1, XI_MMU_PAGE,
+		       g_code) != 0;
+	xi_wii_sd_pager(0);
+	return ok;
+}
+
 static void code_fault(uint32_t ea)
 {
 	uint32_t cpage = (ea - XI_MMU_CODE) / XI_MMU_PAGE;
+	uint32_t f[CODE_AHEAD];
 	uint32_t level = IRQ_Disable();
 
 	if (code_fast_map(cpage)) {
 		IRQ_Restore(level);
 		return;
 	}
-	uint32_t f;
+	uint32_t n =
+		g_code ? 1u :
+			 code_run(g_cframe_of, cpage, g_code_pages, CODE_AHEAD);
 
-	if (g_ncfree)
-		f = (uint32_t)g_cfree[--g_ncfree] + 1u;
-	else {
-		/* the clock over the code frames: a victim is just dropped */
-		for (;;) {
-			uint32_t c = g_chand;
-
-			g_chand = (g_chand + 1u) % g_ncframes;
-			uint32_t cp = g_cpage_of[c];
-
-			if (!cp)
-				continue;
-			uint32_t vea = XI_MMU_CODE + (cp - 1u) * XI_MMU_PAGE;
-			uint32_t *e = pte_find(vea);
-
-			if (g_hw_ref && e && (pte_rd(&e[1]) & PTE_R)) {
-				pte_wr(&e[1], pte_rd(&e[1]) & ~PTE_R);
-				__asm__ volatile("sync" ::: "memory");
-				tlb_flush(vea);
-				continue;
-			}
-			pte_drop_all(vea);
-			g_cframe_of[cp - 1u] = 0;
-			g_cpage_of[c] = 0;
-			f = c + 1u;
-			stat_inc(&g_st.code_reclaimed);
-			break;
-		}
-	}
+	for (uint32_t i = 0; i < n; ++i)
+		f[i] = code_frame();
 	IRQ_Restore(level);
-	uint8_t *p = g_cframes + (f - 1u) * XI_MMU_PAGE;
 	uint64_t t0 = gettime();
-	/* code page reads count as the pager's card time too */
-	xi_wii_sd_pager(1);
-	int ok = fseek(g_code, (long)cpage * XI_MMU_PAGE, SEEK_SET) == 0 &&
-		 fread(p, 1, XI_MMU_PAGE, g_code) != 0;
-	xi_wii_sd_pager(0);
-	if (!ok)
+
+	if (!code_read(cpage, f, n))
 		panic("a code page could not be read", ea);
-	DCStoreRange(p, XI_MMU_PAGE);
-	ICInvalidateRange(p, XI_MMU_PAGE);
+	for (uint32_t i = 0; i < n; ++i) {
+		uint8_t *p = g_cframes + (f[i] - 1u) * XI_MMU_PAGE;
+
+		DCStoreRange(p, XI_MMU_PAGE);
+		ICInvalidateRange(p, XI_MMU_PAGE);
+	}
 	uint64_t ns = ns_since(t0);
 
 	level = IRQ_Disable();
 	stat_add64(&g_st.code_ns, ns);
-	g_cframe_of[cpage] = (uint16_t)f;
-	g_cpage_of[f - 1u] = cpage + 1u;
+	stat_add(&g_st.code_read, n);
+	for (uint32_t i = 0; i < n; ++i) {
+		g_cframe_of[cpage + i] = (uint16_t)f[i];
+		g_cpage_of[f[i] - 1u] = cpage + i + 1u;
+	}
 	code_fast_map(cpage);
 	IRQ_Restore(level);
 }
@@ -2042,6 +2245,17 @@ void xi_mmu_slow(uint8_t *frame)
 		++g_rs.n[g_reuse_class];
 		g_rs.us[g_reuse_class] += own_us;
 		g_rs.dropped = g_reuse.dropped;
+	}
+	if (g_ring && !code) {
+		if (g_ring_head - g_ring_tail < RING) {
+			struct XiMmuFault *f = &g_ring[g_ring_head++ % RING];
+
+			f->ea = ea;
+			f->pc = srr0;
+			f->us = own_us;
+			f->region = region_of(&g_regmap, ea);
+		} else
+			++g_ring_lost;
 	}
 	wr_u32(&g_slow_active, rd_u32(&g_slow_active) - 1u);
 	IRQ_Restore(level);
@@ -2284,6 +2498,72 @@ static int kept_open(const char *swap_path)
 	return 1;
 }
 
+/*
+ * Sets up the code that came with the program (xi_mmu_code_blob) and returns
+ * the frames after it: up to `more` that the code frees, and the room before
+ * the heap. Without a kept swap file, or when the card gives back other bytes,
+ * every page of code stays where it is. -1: no memory.
+ */
+static int code_setup(uint32_t more)
+{
+	const uint32_t pages = code_pages(g_blob_bytes);
+	const char *why = NULL;
+	uint64_t t0 = gettime();
+
+	if (!pages)
+		return 0;
+	if (env_is("FFXI_WII_CODEPAGE", "0"))
+		why = "FFXI_WII_CODEPAGE=0";
+	else if (g_swap_mode != 2)
+		why = "no kept swap file";
+	else if (!more)
+		why = "no larger than its pool";
+	if (!why) {
+		g_stow.hash = (uint32_t *)malloc(pages * sizeof(uint32_t));
+		g_stow.io = kept_io;
+		why = g_stow.hash ?
+			      code_stow(&g_stow, &g_slots, g_blob, g_blob_bytes,
+					g_stage, g_stage_bytes) :
+			      "no memory for its hashes";
+	}
+	if (why)
+		more = 0;
+	g_ncframes = pages - more;
+	g_cfree = (uint16_t *)malloc(g_ncframes * sizeof(uint16_t));
+	g_cpage_of = (uint32_t *)calloc(g_ncframes, sizeof(uint32_t));
+	g_cframe_of = (uint16_t *)calloc(pages, sizeof(uint16_t));
+	if (!g_cfree || !g_cpage_of || !g_cframe_of) {
+		xi_logf("[mmu] out of memory for the paged code's tables");
+		return -1;
+	}
+	g_cframes = g_blob;
+	g_code_pages = pages;
+	for (uint32_t i = 0; i < g_ncframes; ++i) {
+		if (why) {
+			g_cframe_of[i] = (uint16_t)(i + 1u);
+			g_cpage_of[i] = i + 1u;
+		} else
+			g_cfree[i] = (uint16_t)(g_ncframes - 1u - i);
+	}
+	g_ncfree = why ? 0u : g_ncframes;
+	if (why) {
+		DCStoreRange(g_blob, pages * XI_MMU_PAGE);
+		ICInvalidateRange(g_blob, pages * XI_MMU_PAGE);
+	}
+	g_frames1 = g_blob + g_ncframes * XI_MMU_PAGE;
+	stat_set(&g_st.code_frames, g_ncframes);
+	stat_set(&g_st.code_mode, why ? XI_MMU_CODE_KEPT : XI_MMU_CODE_SWAP);
+	g_code_on = 1;
+	xi_logf("[mmu] rarely used code: %u KB at %08x, %s%s; %u KB of it freed, %u KB for code, in %u ms",
+		(unsigned int)(pages * 4u), (unsigned int)(uintptr_t)g_blob,
+		why ? "kept in memory: " :
+		      "in the swap file, read back the same",
+		why ? why : "", (unsigned int)(more * 4u),
+		(unsigned int)(g_ncframes * 4u),
+		(unsigned int)ticks_to_millisecs(gettime() - t0));
+	return (int)(more + g_blob_room);
+}
+
 static int reuse_wanted(uint32_t *mb_out)
 {
 	const char *e = getenv("FFXI_WII_REUSE");
@@ -2294,6 +2574,34 @@ static int reuse_wanted(uint32_t *mb_out)
 	uint32_t mb = m && atoi(m) > 0 ? (uint32_t)atoi(m) : 16u;
 	*mb_out = mb > XI_MMU_REUSE_MB ? XI_MMU_REUSE_MB : mb;
 	return 1;
+}
+
+void xi_mmu_code_blob(void *blob, uint32_t bytes, uint32_t pool_bytes)
+{
+	g_blob = (uint8_t *)blob;
+	g_blob_bytes = bytes;
+	g_blob_pool = pool_bytes;
+	g_blob_room = 0;
+	if (blob == xi_code_blob && xi_heap1_start)
+		g_blob_room = (uint32_t)(xi_heap1_start - xi_code_blob) /
+				      XI_MMU_PAGE -
+			      code_pages(bytes);
+}
+
+/* The frames the code's memory gives once the code is in the swap file. */
+static uint32_t blob_code_frames(void)
+{
+	uint32_t pages = code_pages(g_blob_bytes),
+		 pool = g_blob_pool / XI_MMU_PAGE;
+
+	pool = pool < 2u * CODE_AHEAD ? 2u * CODE_AHEAD : pool;
+	return pages > pool ? pages - pool : 0u;
+}
+
+/* The same with the room between the code and the heap. */
+static uint32_t blob_frames(void)
+{
+	return blob_code_frames() + g_blob_room;
 }
 
 /*
@@ -2310,7 +2618,8 @@ uint32_t xi_mmu_tables_kb(uint32_t nframes, const char *swap_path)
 	    (swap && env_is("FFXI_WII_SWAPOLD", "1")))
 		return UINT32_MAX;
 	/* the page table, memalign'd to its own size */
-	uint32_t b = 2u * (256u << 10) + PAGES * 7u + nframes * 6u;
+	uint32_t b =
+		2u * (256u << 10) + PAGES * 7u + (nframes + blob_frames()) * 6u;
 
 	if (swap) {
 		uint32_t groups = kept_mb() * ((1u << 20) / GROUP_BYTES),
@@ -2362,6 +2671,8 @@ enum {
 	MEM1_KEEP_KB = 16,
 	/* Space for the terrain, character and pose tables plus libogc. */
 	MEM1_GX_KB = 448,
+	/* The least freed code memory that takes the tables (about 900 KB) */
+	CODE_TABLES_MIN = 2 << 20,
 	CARVE_N = 5
 };
 struct Mem1Carve {
@@ -2373,22 +2684,28 @@ struct Mem1Carve {
 
 /*
  * Plans the carve. Returns 1 with the page table placed at *t, or 0 when MEM1
- * is too small.
+ * is too small. freed: [freed, freed_end) is to be carved instead, the memory
+ * of the code that went to the swap file. No heap needs any of it.
  */
 static int carve_plan(struct Mem1Carve *c, uint32_t htab_bytes,
-		      const uint32_t bytes[CARVE_N], void **t)
+		      const uint32_t bytes[CARVE_N], void **t, uintptr_t freed,
+		      uintptr_t freed_end)
 {
-	uintptr_t keep = (uintptr_t)MEM1_KEEP_KB << 10;
-	const uintptr_t lo = ((uintptr_t)SYS_GetArena1Lo() + 31u) &
+	uintptr_t keep = freed ? 0u : (uintptr_t)MEM1_KEEP_KB << 10;
+	const uintptr_t lo = ((freed ? freed : (uintptr_t)SYS_GetArena1Lo()) +
+			      31u) &
 			     ~(uintptr_t)31u,
-			hi = (uintptr_t)SYS_GetArena1Hi() & ~(uintptr_t)31u;
+			hi = (freed ? freed_end :
+				      (uintptr_t)SYS_GetArena1Hi()) &
+			     ~(uintptr_t)31u;
 	if (hi < lo + htab_bytes + keep)
 		return 0;
 	const uintptr_t at = (hi - htab_bytes) & ~(uintptr_t)(htab_bytes - 1u);
 
 	if (at < lo + keep)
 		return 0;
-	if (env_is("FFXI_WII_GX_MEM1", "1") && at - lo >= (MEM1_GX_KB << 10))
+	if (!freed && env_is("FFXI_WII_GX_MEM1", "1") &&
+	    at - lo >= (MEM1_GX_KB << 10))
 		keep = (uintptr_t)MEM1_GX_KB << 10;
 	memset(c, 0, sizeof(*c));
 	c->lo = lo;
@@ -2450,6 +2767,37 @@ static void *carve_take(struct Mem1Carve *c, unsigned int i, size_t bytes)
 	return p;
 }
 
+/* Opens the swap file, or leaves g_swap_mode 0 without one. */
+static void swap_open(const char *swap_path)
+{
+	if (!swap_path || !*swap_path)
+		return;
+	{
+		/* free space and cluster size, for reading the run */
+		struct statvfs vs;
+
+		if (statvfs(swap_path, &vs) == 0)
+			xi_logf("[mmu] the card: %llu MB free of %llu MB, clusters of %u KB",
+				(unsigned long long)vs.f_bavail * vs.f_frsize >>
+					20,
+				(unsigned long long)vs.f_blocks * vs.f_frsize >>
+					20,
+				(unsigned int)(vs.f_bsize >> 10));
+	}
+	if (env_is("FFXI_WII_SWAPOLD", "1") || !kept_open(swap_path))
+		old_open(swap_path);
+	if (g_swap_mode && env_is("FFXI_WII_SWAPCHECK", "1")) {
+		uint32_t cap = g_swap_mode == 2 ? g_slots.groups * SWAP_GROUP :
+						  g_slot_cap;
+		g_slot_hash = (uint32_t *)calloc(cap, sizeof(uint32_t));
+		xi_logf("[mmu] FFXI_WII_SWAPCHECK=1: every slot's bytes hashed when written, checked when read back%s",
+			g_slot_hash ?
+				"" :
+				": no memory for the hashes, not checked");
+	}
+	stat_set(&g_st.swap_mode, (uint32_t)g_swap_mode);
+}
+
 int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 {
 	if (g_ready)
@@ -2494,17 +2842,51 @@ int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 	/* 32768 PTEs in 4096 groups, aligned to its size for SDR1's HTABORG */
 	g_htab_bytes = 256u * 1024u;
 	g_nframes = frame_bytes / XI_MMU_PAGE;
-	if (g_nframes > 0xFFFFu)
-		g_nframes = 0xFFFFu;
+	/* the tables are for the frames in MEM1 too, had or not */
+	const uint32_t more = blob_frames();
+
+	if (g_nframes > 0xFFFFu - more)
+		g_nframes = 0xFFFFu - more;
+	const uint32_t most = g_nframes + more;
+	/*
+	 * The code's memory can hold the tables, and MEM1's top then stays with
+	 * the heap. It is free only once the code is in the swap file, so that
+	 * comes before the tables here.
+	 */
+	const int early = frames_first && swap_path && *swap_path &&
+			  !env_is("FFXI_WII_SWAPOLD", "1") &&
+			  !env_is("FFXI_WII_TABLES_TOP", "0") &&
+			  more * XI_MMU_PAGE >= CODE_TABLES_MIN;
+	int extra = 0;
+
+	LWP_MutexInit(&g_slow_lock, false);
+	LWP_MutexInit(&g_io_lock, false);
+	if (early) {
+		g_frames = (uint8_t *)memalign(XI_MMU_PAGE,
+					       (size_t)g_nframes * XI_MMU_PAGE);
+		swap_open(swap_path);
+		if (g_frames && stage_alloc())
+			extra = code_setup(blob_code_frames());
+		else
+			extra = -1;
+		if (extra < 0) {
+			xi_logf("[mmu] out of memory for %u frames or the swap file's buffer",
+				(unsigned int)g_nframes);
+			return 0;
+		}
+	}
+	const uintptr_t freed = extra * XI_MMU_PAGE >= CODE_TABLES_MIN ?
+					(uintptr_t)g_frames1 :
+					0u;
 	void *t = NULL;
 	struct Mem1Carve mc;
 	const uint32_t tb[CARVE_N] = { PAGES * (uint32_t)sizeof(uint32_t),
 				       PAGES * (uint32_t)sizeof(uint16_t),
-				       PAGES,
-				       g_nframes * (uint32_t)sizeof(uint32_t),
-				       g_nframes * (uint32_t)sizeof(uint16_t) };
+				       PAGES, most * (uint32_t)sizeof(uint32_t),
+				       most * (uint32_t)sizeof(uint16_t) };
 	const int top = !env_is("FFXI_WII_TABLES_TOP", "0") &&
-			carve_plan(&mc, g_htab_bytes, tb, &t);
+			carve_plan(&mc, g_htab_bytes, tb, &t, freed,
+				   freed + (uint32_t)extra * XI_MMU_PAGE);
 	if (top) {
 		/* tables planned for malloc are allocated below */
 		g_slot = (uint32_t *)carve_take(&mc, 0, tb[0]);
@@ -2512,17 +2894,20 @@ int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 		g_flags = (uint8_t *)carve_take(&mc, 2, tb[2]);
 		g_page_of = (uint32_t *)carve_take(&mc, 3, tb[3]);
 		g_free = (uint16_t *)carve_take(&mc, 4, tb[4]);
-		/* the heap's MEM1 now ends below the carve */
-		SYS_SetArena1Hi((void *)mc.cur);
+		/* the frames or the heap's MEM1 now end below the carve */
+		if (freed)
+			extra = (int)((mc.cur - freed) / XI_MMU_PAGE);
+		else
+			SYS_SetArena1Hi((void *)mc.cur);
 	} else
 		t = memalign(g_htab_bytes, g_htab_bytes);
-	if (frames_first)
+	if (frames_first && !early)
 		g_frames = (uint8_t *)memalign(XI_MMU_PAGE,
 					       (size_t)g_nframes * XI_MMU_PAGE);
 	if (!g_free)
-		g_free = (uint16_t *)malloc(g_nframes * sizeof(uint16_t));
+		g_free = (uint16_t *)malloc(most * sizeof(uint16_t));
 	if (!g_page_of)
-		g_page_of = (uint32_t *)calloc(g_nframes, sizeof(uint32_t));
+		g_page_of = (uint32_t *)calloc(most, sizeof(uint32_t));
 	if (!g_frame_of)
 		g_frame_of = (uint16_t *)calloc(PAGES, sizeof(uint16_t));
 	if (!g_flags)
@@ -2530,7 +2915,9 @@ int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 	if (!g_slot)
 		g_slot = (uint32_t *)calloc(PAGES, sizeof(uint32_t));
 	if (top)
-		xi_logf("[mmu] the tables at MEM1's top (FFXI_WII_TABLES_TOP=1): the page table at %08x, the slot table at %08x, frame_of %08x, flags %08x, page_of %08x, free %08x; %u KB carved, %u KB left to malloc, the room above the table %u KB unused; MEM1's heap %08x-%08x",
+		xi_logf("[mmu] the tables %s: the page table at %08x, the slot table at %08x, frame_of %08x, flags %08x, page_of %08x, free %08x; %u KB carved, %u KB left to malloc, the room above the table %u KB unused; MEM1's heap %08x-%08x",
+			freed ? "where the code was" :
+				"at MEM1's top (FFXI_WII_TABLES_TOP=1)",
 			(unsigned int)(uintptr_t)t,
 			(unsigned int)(uintptr_t)g_slot,
 			(unsigned int)(uintptr_t)g_frame_of,
@@ -2570,38 +2957,8 @@ int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 	g_htab = (uint32_t *)t;
 	g_pteg_mask = (g_htab_bytes >> 6) - 1u;
 	stat_set(&g_st.htab_bytes, g_htab_bytes);
-	LWP_MutexInit(&g_slow_lock, false);
-	LWP_MutexInit(&g_io_lock, false);
-
-	if (swap_path && *swap_path) {
-		{
-			/* free space and cluster size, for reading the run */
-			struct statvfs vs;
-
-			if (statvfs(swap_path, &vs) == 0)
-				xi_logf("[mmu] the card: %llu MB free of %llu MB, clusters of %u KB",
-					(unsigned long long)vs.f_bavail *
-							vs.f_frsize >>
-						20,
-					(unsigned long long)vs.f_blocks *
-							vs.f_frsize >>
-						20,
-					(unsigned int)(vs.f_bsize >> 10));
-		}
-		if (env_is("FFXI_WII_SWAPOLD", "1") || !kept_open(swap_path))
-			old_open(swap_path);
-		if (g_swap_mode && env_is("FFXI_WII_SWAPCHECK", "1")) {
-			uint32_t cap = g_swap_mode == 2 ?
-					       g_slots.groups * SWAP_GROUP :
-					       g_slot_cap;
-			g_slot_hash = (uint32_t *)calloc(cap, sizeof(uint32_t));
-			xi_logf("[mmu] FFXI_WII_SWAPCHECK=1: every slot's bytes hashed when written, checked when read back%s",
-				g_slot_hash ?
-					"" :
-					": no memory for the hashes, not checked");
-		}
-	}
-	stat_set(&g_st.swap_mode, (uint32_t)g_swap_mode);
+	if (!early)
+		swap_open(swap_path);
 	if (!frames_first) {
 		/*
 		 * plat_window sized the keep assuming the tables went to MEM1.
@@ -2632,6 +2989,13 @@ int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 	}
 	if (!stage_alloc())
 		return 0;
+	g_nmain = g_nframes;
+	if (!early) {
+		extra = code_setup(blob_code_frames());
+		if (extra < 0)
+			return 0;
+	}
+	g_nframes += (uint32_t)extra;
 	for (uint32_t i = 0; i < g_nframes; ++i)
 		g_free[i] = (uint16_t)(g_nframes - 1u - i);
 	g_nfree = g_nframes;
@@ -2676,8 +3040,9 @@ int xi_mmu_init(uint32_t frame_bytes, const char *swap_path)
 		discard_unknown ?
 			"; FFXI_WII_DISCARD's value not one of 1, 0, count, check: taken as 0" :
 			"");
-	xi_logf("[mmu] page table %u KB, %u frames (%u MB), swap %s; the hardware keeps R %s, C %s; changed pages of zeros %s%s%s",
+	xi_logf("[mmu] page table %u KB, %u frames (%u MB; %u of them where code was), swap %s; the hardware keeps R %s, C %s; changed pages of zeros %s%s%s",
 		g_htab_bytes >> 10, g_nframes, g_nframes / 256u,
+		g_nframes - g_nmain,
 		g_swap_mode == 2 ? "the kept file" :
 		g_swap_mode == 1 ? "the old file" :
 				   "none",
@@ -2711,7 +3076,8 @@ int xi_mmu_ready(void)
 
 int xi_mmu_code_init(const char *path, uint32_t code_bytes, uint32_t pool_bytes)
 {
-	if (!g_ready || g_code || !code_bytes || code_bytes > 0x20000000u)
+	if (!g_ready || g_code_on || !code_bytes ||
+	    code_bytes > XI_MMU_CODE_MAX)
 		return 0;
 	g_code_pages = (code_bytes + XI_MMU_PAGE - 1u) / XI_MMU_PAGE;
 	g_ncframes = pool_bytes / XI_MMU_PAGE;
@@ -2736,8 +3102,9 @@ int xi_mmu_code_init(const char *path, uint32_t code_bytes, uint32_t pool_bytes)
 		g_cfree[i] = (uint16_t)(g_ncframes - 1u - i);
 	g_ncfree = g_ncframes;
 	stat_set(&g_st.code_frames, g_ncframes);
-	/* last: in_code() sees the region from here on */
+	stat_set(&g_st.code_mode, XI_MMU_CODE_FILE);
 	g_code = f;
+	g_code_on = 1;
 	printf("[mmu] code region: %u KB from %s, %u frames\n",
 	       g_code_pages * 4u, path, g_ncframes);
 	return 1;
@@ -2797,9 +3164,11 @@ void xi_mmu_decommit(uint32_t ea, uint32_t size)
 		if (g_reuse_on && (g_flags[p] & F_TAKEN))
 			reuse_forget(&g_reuse, p);
 		g_flags[p] = 0;
+		file_forget(p);
 		IRQ_Restore(level);
 	}
 	count_slots();
+	file_reap();
 	LWP_MutexUnlock(g_slow_lock);
 }
 
@@ -2836,8 +3205,9 @@ void xi_mmu_freed(uint32_t start, uint32_t end, uint32_t gave,
 		if (discard && committed && !(g_flags[p] & (F_PIN | F_BUSY)) &&
 		    g_frame_of[p])
 			pte_drop_every(p * XI_MMU_PAGE);
-		uint32_t slot = 0,
-			 r = freed_page(&t, p, committed, discard, &slot);
+		const int how = discard && freed_head(p, gave) ? FREED_KEEP :
+								 discard;
+		uint32_t slot = 0, r = freed_page(&t, p, committed, how, &slot);
 		/* a marked page's next touch must fault so it is counted */
 		if (!discard && (r & FREED_HAD_FRAME))
 			pte_drop_every(p * XI_MMU_PAGE);
@@ -2845,6 +3215,8 @@ void xi_mmu_freed(uint32_t start, uint32_t end, uint32_t gave,
 			slot_give(slot - 1u);
 		if (discard && (r & FREED_WAS_TAKEN) && g_reuse_on)
 			reuse_forget(&g_reuse, p);
+		if (discard && (r & FREED_DONE))
+			file_forget(p);
 		if (r & FREED_DONE) {
 			++done;
 			frames += (r & FREED_HAD_FRAME) != 0;
@@ -2867,7 +3239,177 @@ void xi_mmu_freed(uint32_t start, uint32_t end, uint32_t gave,
 	stat_add(&g_st.freed_skipped, skipped);
 	stat_add(&g_st.freed_again, again);
 	IRQ_Restore(level);
+	file_reap();
 	LWP_MutexUnlock(g_slow_lock);
+}
+
+int xi_mmu_zero(uint32_t ea, uint32_t size)
+{
+	/* shutdown holds the lock for good */
+	if (!g_ready || ea % XI_MMU_PAGE || size % XI_MMU_PAGE ||
+	    ea >= XI_MMU_WINDOW || size > XI_MMU_WINDOW - ea ||
+	    xi_wii_exiting())
+		return -1;
+	uint32_t lo = ea / XI_MMU_PAGE, hi = lo + size / XI_MMU_PAGE;
+	int dropped = 0;
+
+	LWP_MutexLock(g_slow_lock);
+	for (uint32_t p = lo; p < hi; ++p) {
+		/* a page at a time: the game's threads keep running between */
+		uint32_t level = IRQ_Disable();
+		uint8_t fl = g_flags[p];
+		uint32_t f = g_frame_of[p];
+		int left = !is_committed(p) || file_backed(p) ||
+			   (fl & (F_PIN | F_BUSY | F_CLEANING));
+
+		if (left) {
+			IRQ_Restore(level);
+			/* the touch may fault, which takes the lock */
+			LWP_MutexUnlock(g_slow_lock);
+			memset((void *)(uintptr_t)(p * XI_MMU_PAGE), 0,
+			       XI_MMU_PAGE);
+			LWP_MutexLock(g_slow_lock);
+			continue;
+		}
+		if (f) {
+			/* a write through the frame sets no C bit */
+			zero_frame(frame_ptr(f));
+			g_flags[p] = (uint8_t)(fl | F_DIRTY);
+		} else {
+			if (g_slot[p]) {
+				slot_give(g_slot[p] - 1u);
+				g_slot[p] = 0;
+			}
+			/* its next touch is a first one */
+			if (g_reuse_on && (fl & F_TAKEN))
+				reuse_forget(&g_reuse, p);
+			g_flags[p] =
+				(uint8_t)(fl & ~(F_SWAP | F_DIRTY | F_TAKEN));
+			++dropped;
+		}
+		IRQ_Restore(level);
+	}
+	count_slots();
+	LWP_MutexUnlock(g_slow_lock);
+	return dropped;
+}
+
+void xi_mmu_fault_ring(int on)
+{
+	if (on && !g_ring)
+		g_ring = (struct XiMmuFault *)calloc(RING, sizeof(*g_ring));
+}
+
+uint32_t xi_mmu_faults(struct XiMmuFault *out, uint32_t max, uint32_t *lost)
+{
+	uint32_t n = 0, level = IRQ_Disable();
+
+	while (n < max && g_ring_tail != g_ring_head)
+		out[n++] = g_ring[g_ring_tail++ % RING];
+	*lost = g_ring_lost;
+	g_ring_lost = 0;
+	IRQ_Restore(level);
+	return n;
+}
+
+void xi_mmu_file_ops(const struct XiMmuFileOps *ops, uint32_t ahead)
+{
+	g_file_ops = ops;
+	if (ahead)
+		g_file_ahead = ahead;
+}
+
+/*
+ * Sets up the file read buffer on the first map, slow path's lock held. The
+ * file ops come before the pager has its frames and g_stage.
+ */
+static int file_stage_ready(void)
+{
+	static int failed;
+
+	if (g_file_stage || failed)
+		return g_file_stage != NULL;
+	if (g_file_ahead > g_nframes / 4u)
+		g_file_ahead = g_nframes / 4u;
+	g_file_stage = g_stage;
+	if (g_file_ahead * XI_MMU_PAGE > g_stage_bytes)
+		g_file_stage =
+			(uint8_t *)memalign(32, g_file_ahead * XI_MMU_PAGE);
+	if (!g_file_stage) {
+		failed = 1;
+		xi_logf("[mmu] out of memory for a %u KB file read buffer: file pages off",
+			(unsigned int)g_file_ahead * 4u);
+	} else
+		xi_logf("[mmu] file pages: up to %u pages a read",
+			(unsigned int)g_file_ahead);
+	return g_file_stage != NULL;
+}
+
+int xi_mmu_file_map(uint32_t ea, uint32_t size, void *h, uint64_t offset)
+{
+	if (!g_ready || !g_file_ops || !g_stage || !size ||
+	    (ea | size) % XI_MMU_PAGE || ea >= XI_MMU_WINDOW ||
+	    size > XI_MMU_WINDOW - ea || xi_wii_exiting())
+		return 0;
+	uint32_t lo = ea / XI_MMU_PAGE, hi = lo + size / XI_MMU_PAGE;
+	struct FileRange *r = NULL;
+
+	LWP_MutexLock(g_slow_lock);
+	if (!file_stage_ready()) {
+		LWP_MutexUnlock(g_slow_lock);
+		return 0;
+	}
+	file_reap();
+	for (uint32_t i = 0; i < FILE_RANGES && !r; ++i)
+		if (!g_file[i].live && !g_file[i].h)
+			r = &g_file[i];
+	/* the cleaner may be writing a page's frame: leave the span alone */
+	for (uint32_t p = lo; r && p < hi; ++p)
+		if (!is_committed(p) ||
+		    (g_flags[p] & (F_PIN | F_BUSY | F_CLEANING)))
+			r = NULL;
+	if (!r) {
+		stat_inc(&g_st.file_refused);
+		LWP_MutexUnlock(g_slow_lock);
+		return 0;
+	}
+	for (uint32_t p = lo; p < hi; ++p) {
+		/* a page at a time: the game's threads keep running between */
+		uint32_t level = IRQ_Disable();
+		uint32_t f = g_frame_of[p];
+
+		if (f) {
+			pte_drop_every(p * XI_MMU_PAGE);
+			g_frame_of[p] = 0;
+			g_page_of[f - 1u] = 0;
+			g_free[g_nfree++] = (uint16_t)(f - 1u);
+			count_used();
+		}
+		if (g_slot[p]) {
+			slot_give(g_slot[p] - 1u);
+			g_slot[p] = 0;
+		}
+		if (g_reuse_on && (g_flags[p] & F_TAKEN))
+			reuse_forget(&g_reuse, p);
+		g_flags[p] = 0;
+		file_forget(p);
+		g_file_bits[p >> 5] |= 1u << (p & 31);
+		IRQ_Restore(level);
+	}
+	r->lo = lo;
+	r->hi = hi;
+	r->offset = offset;
+	r->h = h;
+	r->seq = ++g_file_seq;
+	r->live = hi - lo;
+	count_slots();
+	uint32_t level = IRQ_Disable();
+
+	stat_inc(&g_st.file_maps);
+	stat_add(&g_st.file_mapped, hi - lo);
+	IRQ_Restore(level);
+	LWP_MutexUnlock(g_slow_lock);
+	return 1;
 }
 
 int xi_mmu_discard_mode(void)
@@ -2894,6 +3436,11 @@ void xi_mmu_regions_set(const struct XiMmuRegion *r, uint32_t n,
 int xi_mmu_committed(uint32_t ea)
 {
 	return ea < XI_MMU_WINDOW && is_committed(ea / XI_MMU_PAGE);
+}
+
+int xi_mmu_resident(uint32_t ea)
+{
+	return g_ready && ea < XI_MMU_WINDOW && g_frame_of[ea / XI_MMU_PAGE];
 }
 
 int xi_mmu_pin(uint32_t ea, uint32_t size)
@@ -3127,7 +3674,7 @@ void xi_mmu_exit_close(char *note, size_t n)
 		g_swap_card = NULL;
 	}
 #endif
-	/* the code file stays open: in_code() tests it in the fast path */
+	/* the code file stays open: a fault may still name it */
 	snprintf(note, n, "swap.bin (%s): sync %d, close %d",
 		 g_swap_mode == 2 ? "kept" :
 		 g_swap_mode == 1 ? "old" :
@@ -3350,8 +3897,9 @@ __asm__(FAST_ENTRY(
 			     "    rfi\n"
 			     /*
 			      * xi_mmu_table_set(sdr1 r3, sr0 r4), interrupts
-			      * off. In real mode it sets segment registers 0
-			      * to 3 (sr0, sr0 + 1, ...) and SDR1, then clears
+			      * off. In real mode it sets segment registers 0,
+			      * 1 (the data window) and 7 (the code region) to
+			      * sr0 + n, and SDR1, then clears
 			      * the TLB's 64 sets. SDR1 must not change with
 			      * MSR[IR] or MSR[DR] set and needs a sync before
 			      * it. mtsr needs a context sync before and after
@@ -3373,9 +3921,8 @@ __asm__(FAST_ENTRY(
 			     ".Lxi_real:\n"
 			     "    sync\n"
 			     "    mtsr    0, 4\n    addi 4, 4, 1\n"
-			     "    mtsr    1, 4\n    addi 4, 4, 1\n"
-			     "    mtsr    2, 4\n    addi 4, 4, 1\n"
-			     "    mtsr    3, 4\n"
+			     "    mtsr    1, 4\n    addi 4, 4, 6\n"
+			     "    mtsr    7, 4\n"
 			     "    isync\n    sync\n"
 			     "    mtsdr1  3\n    isync\n"
 			     "    li      8, 64\n    mtctr 8\n    li 8, 0\n"
@@ -3410,6 +3957,12 @@ int xi_mmu_ready(void)
 {
 	return 0;
 }
+void xi_mmu_code_blob(void *blob, uint32_t bytes, uint32_t pool_bytes)
+{
+	(void)blob;
+	(void)bytes;
+	(void)pool_bytes;
+}
 int xi_mmu_code_init(const char *path, uint32_t code_bytes, uint32_t pool_bytes)
 {
 	(void)path;
@@ -3440,10 +3993,45 @@ int xi_mmu_discard_mode(void)
 {
 	return XI_MMU_DISCARD_OFF;
 }
+int xi_mmu_zero(uint32_t ea, uint32_t size)
+{
+	(void)ea;
+	(void)size;
+	return -1;
+}
+void xi_mmu_file_ops(const struct XiMmuFileOps *ops, uint32_t ahead)
+{
+	(void)ops;
+	(void)ahead;
+}
+int xi_mmu_file_map(uint32_t ea, uint32_t size, void *h, uint64_t offset)
+{
+	(void)ea;
+	(void)size;
+	(void)h;
+	(void)offset;
+	return 0;
+}
 int xi_mmu_committed(uint32_t ea)
 {
 	(void)ea;
 	return 0;
+}
+void xi_mmu_fault_ring(int on)
+{
+	(void)on;
+}
+uint32_t xi_mmu_faults(struct XiMmuFault *out, uint32_t max, uint32_t *lost)
+{
+	(void)out;
+	(void)max;
+	*lost = 0;
+	return 0;
+}
+int xi_mmu_resident(uint32_t ea)
+{
+	(void)ea;
+	return 1;
 }
 int xi_mmu_pin(uint32_t ea, uint32_t size)
 {

@@ -373,6 +373,71 @@ static void trace_miss(const char *api, const char *path)
 		fprintf(stderr, "[trace] %s failed: %s\n", api, path);
 }
 
+static struct {
+	char path[96];
+	uint64_t size;
+	uint32_t ms; /* when it opened; 0 none (32 bits: the Wii's atomics) */
+} g_big_file;
+static int64_t g_file_log = -1; /* bytes, 0 off */
+
+/* The part of a game path worth a log line: from the game folder on. */
+static const char *game_part(const char *host)
+{
+	const char *p = strstr(host, "FINAL FANTASY XI/");
+
+	return p ? p + 17 : host;
+}
+
+static void note_big_file(const char *host, PlatFile *f)
+{
+	if (g_file_log < 0) {
+		const char *e = getenv("FFXI_FILE_LOG_KB");
+
+		g_file_log = e && *e ? (int64_t)atoi(e) * 1024 : 0;
+	}
+	if (!g_file_log)
+		return;
+	int64_t size = plat_file_size(f);
+
+	if (size < g_file_log)
+		return;
+	const char *part = game_part(host);
+	uint32_t ms = (uint32_t)(rt_monotonic_ns() / 1000000u) | 1;
+	/* Music streams and some tables reopen one file again and again. */
+	static uint32_t seen[16];
+	static unsigned int next;
+	uint32_t hash = 2166136261u;
+	int known = 0;
+
+	for (const char *c = part; *c; c++)
+		hash = (hash ^ (uint8_t)*c) * 16777619u;
+	for (unsigned int i = 0; i < 16; i++)
+		known |= seen[i] == hash;
+	if (!known)
+		seen[next++ % 16] = hash;
+
+	/* Music reopens its stream all the time and would hide the rest. */
+	if (strncmp(part, "sound/", 6)) {
+		snprintf(g_big_file.path, sizeof(g_big_file.path), "%s", part);
+		g_big_file.size = (uint64_t)size;
+		__atomic_store_n(&g_big_file.ms, ms, __ATOMIC_RELEASE);
+	}
+	if (!known)
+		rt_log("[file] read %s, %.2f MB\n", part, size / 1048576.0);
+}
+
+int k32_last_big_file(char *path, size_t n, uint64_t *size, uint64_t *ms)
+{
+	uint32_t at = __atomic_load_n(&g_big_file.ms, __ATOMIC_ACQUIRE);
+
+	if (!at)
+		return 0;
+	*ms = at;
+	snprintf(path, n, "%s", g_big_file.path);
+	*size = g_big_file.size;
+	return 1;
+}
+
 static void sh_CreateFileA(Guest *g)
 {
 	char host[1400];
@@ -443,6 +508,8 @@ static void sh_CreateFileA(Guest *g)
 		trace_miss("CreateFileA", ARGS(0));
 		RET(INVALID_HANDLE, 7);
 	}
+	if (!(flags & PLAT_WRITE))
+		note_big_file(host, f);
 #if defined(__SWITCH__)
 	if (keep)
 		dat_keep(f, host);
@@ -464,6 +531,10 @@ static void sh_ReadFile(Guest *g)
 	}
 	uint64_t t0 = rt_monotonic_ns();
 
+#ifdef FFXI_WII
+	if (!gt_is_game())
+		gt_loader();
+#endif
 	gt_unlock(); /* file I/O may block: other guest threads run meanwhile */
 	int64_t got = plat_file_read(f, GUEST_PTR(ARG(1)), n);
 	gt_lock();
@@ -752,6 +823,7 @@ static int find_fill(Find *f, uint32_t out)
 	return 1;
 }
 
+static int find_add(Find *f, const char *name);
 static void find_list(Find *f, const char *pattern, int dots);
 
 static void sh_FindFirstFileA(Guest *g)
@@ -786,6 +858,10 @@ static void sh_FindFirstFileA(Guest *g)
 	const char *first = NULL;
 	PlatStat first_st;
 
+	if (!f) {
+		gt_set_error(ERROR_NOT_ENOUGH_MEMORY);
+		RET(INVALID_HANDLE, 2);
+	}
 	/*
 	 * Case matching, single-file stats, and folder listings run without
 	 * the guest lock so loader thread DAT lookups do not block rendering.
@@ -804,10 +880,10 @@ static void sh_FindFirstFileA(Guest *g)
 		if (sep && plat_stat(one, &first_st)) {
 			*sep = 0;
 			snprintf(f->dir_host, sizeof(f->dir_host), "%s", one);
-			f->names = (char **)malloc(sizeof(*f->names));
-			f->names[f->n++] = strdup(sep + 1);
-			f->next = 1;
-			first = f->names[0];
+			if (find_add(f, sep + 1)) {
+				f->next = 1;
+				first = f->names[0];
+			}
 		}
 	}
 	if (!first && dir_map) {
@@ -821,10 +897,10 @@ static void sh_FindFirstFileA(Guest *g)
 				 plat_path_sep, pattern);
 			if ((!one_map || strcmp(host, one) != 0) &&
 			    plat_stat(host, &first_st)) {
-				f->names = (char **)malloc(sizeof(*f->names));
-				f->names[f->n++] = strdup(pattern);
-				f->next = 1;
-				first = f->names[0];
+				if (find_add(f, pattern)) {
+					f->next = 1;
+					first = f->names[0];
+				}
 			}
 		}
 		if (!first)
@@ -855,6 +931,24 @@ static void sh_FindFirstFileA(Guest *g)
 	RET(k_new(K_FIND, f, find_close), 2);
 }
 
+/* Adds a name to the list. Returns 0 when out of memory, with it left out. */
+static int find_add(Find *f, const char *name)
+{
+	if (!(f->n % 64u)) {
+		char **names = (char **)realloc(
+			f->names, (f->n + 64u) * sizeof(*f->names));
+
+		if (!names)
+			return 0;
+		f->names = names;
+	}
+	f->names[f->n] = strdup(name);
+	if (!f->names[f->n])
+		return 0;
+	f->n++;
+	return 1;
+}
+
 /* the folder's names matching pattern (and . and .. when dots), into f; f->listed -1 when it can't be opened */
 static void find_list(Find *f, const char *pattern, int dots)
 {
@@ -864,28 +958,18 @@ static void find_list(Find *f, const char *pattern, int dots)
 		return;
 	}
 	f->listed = 1;
-	unsigned cap = 0;
 	if (dots)
 		for (int k = 0; k < 2; ++k)
-			if (wild(pattern, k ? ".." : ".")) {
-				if (f->n == cap)
-					f->names = (char **)realloc(
-						f->names,
-						(cap = cap ? cap * 2 : 64) *
-							sizeof *f->names);
-				f->names[f->n++] = strdup(k ? ".." : ".");
-			}
+			if (wild(pattern, k ? ".." : "."))
+				find_add(f, k ? ".." : ".");
 	for (const char *e; (e = plat_dir_next(d));) {
 		char gname[300];
 		to_guest_name(e, gname, sizeof gname);
 		if (!wild(pattern,
 			  gname)) /* without wildcards: a case-insensitive name match */
 			continue;
-		if (f->n == cap)
-			f->names = (char **)realloc(f->names,
-						    (cap = cap ? cap * 2 : 64) *
-							    sizeof *f->names);
-		f->names[f->n++] = strdup(e);
+		if (!find_add(f, e))
+			break;
 	}
 	plat_dir_close(d);
 }

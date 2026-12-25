@@ -20,6 +20,11 @@ void xi_packet_tap(void (*tap)(const uint8_t *, size_t))
 static uint64_t clock_ms;
 static uint32_t picks, lists, frame;
 static char logbuf[2048];
+void gt_share_visit(uint32_t visit)
+{
+	(void)visit;
+}
+
 uint64_t rt_monotonic_ns(void)
 {
 	return clock_ms * 1000000ull;

@@ -42,6 +42,7 @@
 #include <gccore.h>
 #include <network.h>
 #include <ogc/lwp_watchdog.h>
+#include <ogc/usbstorage.h>
 #include <wiiuse/wpad.h>
 
 #include "launcher_app.h"
@@ -49,13 +50,10 @@
 #include "net_stream.h"
 #include "update/xiupdate.h"
 
-/* loader/go.S */
-extern const uint8_t xi_go[], xi_go_end[];
-
 /* Set from callbacks on other threads. */
 static int g_power, g_quit;
 
-#define ARGS_MAX 64
+#define ARGS_MAX 128
 static int g_argc;
 static char *g_argv[ARGS_MAX];
 static FILE *g_log;
@@ -176,6 +174,10 @@ static int env_arg(const char *a)
 	return 1;
 }
 
+/*
+ * libogc's reset leaves /dev/usb/ven open. IOS then may not list the USB
+ * drive for the game, which opens it again.
+ */
 static void card_off(void)
 {
 	if (g_log) {
@@ -184,6 +186,8 @@ static void card_off(void)
 	}
 	fatUnmount("sd");
 	fatUnmount("usb");
+	__io_usbstorage.shutdown();
+	USB_Deinitialize();
 }
 
 static void __attribute__((noreturn)) leave(int code)
@@ -478,6 +482,9 @@ int main(int argc, char **argv)
 	static struct XiLauncher l;
 
 	xi_l_init(&l, &s, usb != NULL, 1);
+	l.usb_missing = xi_l_usb_missing(g_argc, g_argv);
+	if (l.usb_missing)
+		xl_logf("[launcher] the game found no USB drive");
 
 	const char *upd = getenv("FFXI_WII_UPDATE");
 

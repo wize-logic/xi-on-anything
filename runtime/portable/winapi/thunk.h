@@ -59,6 +59,8 @@ extern void (*thunk_timer)(uint64_t ns);
  * on the calling thread, with its "DLL!name". NULL: not traced.
  */
 extern void (*thunk_scope)(const char *name, int enter);
+/* each call from the game, its return address and time (FFXI_GX_SLOWLOG) */
+extern void (*thunk_seen)(const char *name, uint32_t from, uint64_t ns);
 /* ... and per shim, for this thread (the game's: host64 sets it at Present); thunk_prof_report
  * logs the top shims by time since the last report. */
 extern uint32_t thunk_prof_thread;

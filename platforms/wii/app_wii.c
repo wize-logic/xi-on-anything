@@ -15,6 +15,7 @@
 #if defined(__wii__)
 #include "exit_wii.h"
 #include "ios_trace.h"
+#include "launcher/launcher_core.h"
 #include "loader/return_area.h"
 #include "mmu_wii.h"
 #include "plat.h"
@@ -72,9 +73,33 @@ static void keep_stub(void)
 	}
 }
 
+/*
+ * The launcher's DOL, read into MEM2 to start in place of the way back to
+ * the loader, and its command line. NULL when not asked for.
+ */
+static uint8_t *g_next_dol;
+static uint32_t g_next_size, g_next_line_used;
+static char g_next_line[2048];
+
 int xi_wii_has_loader(void)
 {
-	return g_have_stub;
+	return g_have_stub || g_next_dol;
+}
+
+/* Interrupts are off, and MEM1's top is no longer in use. */
+static void start_next_dol(void)
+{
+	memcpy((void *)XI_DOL_ARGS_AT, g_next_line, g_next_line_used);
+	DCFlushRange((void *)XI_DOL_ARGS_AT, g_next_line_used);
+
+	uint32_t go_n = (uint32_t)(xi_go_end - xi_go);
+
+	memcpy((void *)XI_DOL_GO_AT, xi_go, go_n);
+	DCFlushRange((void *)XI_DOL_GO_AT, go_n);
+	ICInvalidateRange((void *)XI_DOL_GO_AT, go_n);
+	DCFlushRange(g_next_dol, g_next_size);
+	((void (*)(const uint8_t *, const uint8_t *))XI_DOL_GO_AT)(g_next_dol,
+								   g_next_dol);
 }
 
 /*
@@ -84,6 +109,8 @@ int xi_wii_has_loader(void)
  */
 void xi_wii_jump_to_loader(void)
 {
+	if (g_next_dol)
+		start_next_dol();
 	if (!g_have_stub)
 		return;
 	int how = XI_EXIT_OK;
@@ -155,7 +182,7 @@ void xi_wii_way_back_text(char *out, size_t n)
 #endif
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#define ARGS_MAX 64
+#define ARGS_MAX 128
 static char *g_argv[ARGS_MAX];
 static int g_argc;
 /*
@@ -683,14 +710,25 @@ static const char *stream_kept_text(const struct XiNetStreamStats *st)
 unsigned int g_dvmDefaultCachePages = 16;
 unsigned int g_dvmDefaultSectorsPerPage = 64;
 
-/* libdvm's own default for a USB drive, as fatInitDefault mounts it */
+/*
+ * libdvm's own 4 pages for a USB drive, or as many as the card's when the
+ * game is on it: 4 thrash on its paths.
+ */
 #define USB_PAGES 4u
+#define USB_PAGES_GAME 16u
 #define USB_SECTORS 64u
+/* How long to wait for the USB drive when the game is on it. */
+#define USB_WAIT_MS 10000u
+#define USB_TRY_MS 250u
+#define USB_RESTART_TRIES 8u
 
 static struct XiSdCounts g_sd;
 static struct XiSdLayout g_layout;
 static lwp_t g_sd_pager_thread = LWP_THREAD_NULL;
 static char g_mount_text[200] = "no card";
+static char g_usb_text[200];
+/* The game's files are on usb: and no drive came up. */
+static int g_usb_missing;
 /* The card was mounted at the start, so the way out unmounts it. */
 static int g_card_ok;
 
@@ -888,6 +926,74 @@ static void app_working_dir(void)
 	}
 }
 
+static int usb_mount_once(int xiwl, unsigned int pages)
+{
+#if defined(XI_WII_XIWL)
+	if (xiwl) {
+		unsigned int was_pages = g_dvmDefaultCachePages;
+		unsigned int was_sectors = g_dvmDefaultSectorsPerPage;
+
+		/* Its fatMountSimple reads libdvm's defaults. */
+		g_dvmDefaultCachePages = pages;
+		g_dvmDefaultSectorsPerPage = USB_SECTORS;
+		int ok = wl_platform_fs_mount(WL_DEVICE_USB) == WL_OK;
+
+		g_dvmDefaultCachePages = was_pages;
+		g_dvmDefaultSectorsPerPage = was_sectors;
+		return ok;
+	}
+#endif
+	(void)xiwl;
+	return dvmProbeMountDiscIface("usb", &__io_usbstorage, pages,
+				      USB_SECTORS) > 0;
+}
+
+/*
+ * The USB drive, as usb:. With the game on it, waits for the drive: IOS
+ * lists drives in its own time after USB is opened, and a drive can be slow
+ * to wake. USB is closed and opened again every USB_RESTART_TRIES tries.
+ */
+static void usb_mount(int argc, char **argv, int xiwl)
+{
+	int wanted = 0, ok, starts = 1;
+	unsigned int tries = 1;
+	uint64_t t0 = gettime();
+
+	for (int i = 0; i < argc; ++i)
+		wanted |= argv[i] && !strncmp(argv[i], "usb:/", 5);
+	unsigned int pages = wanted ? USB_PAGES_GAME : USB_PAGES;
+
+	while (!(ok = usb_mount_once(xiwl, pages)) && wanted &&
+	       diff_msec(t0, gettime()) < USB_WAIT_MS) {
+		if (tries++ % USB_RESTART_TRIES == 0) {
+			__io_usbstorage.shutdown();
+			USB_Deinitialize();
+			++starts;
+		}
+		usleep(USB_TRY_MS * 1000u);
+	}
+	g_usb_missing = wanted && !ok;
+
+	usb_device_entry dev[8] = { 0 };
+	u8 n = 0;
+
+	/* Class 0 also lists keyboards and the like. */
+	int r = USB_GetDeviceList(dev, ARRAY_SIZE(dev), 0, &n);
+
+	const char *state = "no drive";
+
+	if (ok)
+		state = "mounted";
+	else if (wanted)
+		state = "no drive, and the game is on it";
+	snprintf(
+		g_usb_text, sizeof(g_usb_text),
+		"usb: %s, %u try(s), %d start(s), %u ms, %u cache pages; IOS lists %u device(s) (%d), the first id %08x",
+		state, tries, starts, (unsigned int)diff_msec(t0, gettime()),
+		pages, (unsigned int)n, r,
+		n ? (unsigned int)dev[0].device_id : 0u);
+}
+
 static int sd_mount(int argc, char **argv)
 {
 	const char *e = early_arg(argc, argv, "FFXI_WII_SDPAGES");
@@ -951,16 +1057,7 @@ static int sd_mount(int argc, char **argv)
 			ok ? "" : ": no card");
 		if (ok)
 			sd_layout_probe(64u);
-		/*
-		 * The USB drive, as fatInitDefault mounts it. Its
-		 * fatMountSimple reads libdvm's defaults, so they are set to
-		 * libdvm's 4 pages for it, saving 384 KB of MEM2.
-		 */
-		g_dvmDefaultCachePages = USB_PAGES;
-		g_dvmDefaultSectorsPerPage = USB_SECTORS;
-		wl_platform_fs_mount(WL_DEVICE_USB);
-		g_dvmDefaultCachePages = pages;
-		g_dvmDefaultSectorsPerPage = sectors;
+		usb_mount(argc, argv, 1);
 	}
 	if (mode != 1) {
 		if (ok)
@@ -968,8 +1065,7 @@ static int sd_mount(int argc, char **argv)
 		return ok;
 	}
 #endif
-	/* The USB drive, as fatInitDefault mounts it. */
-	dvmProbeMountDiscIface("usb", &__io_usbstorage, USB_PAGES, USB_SECTORS);
+	usb_mount(argc, argv, 0);
 	if (ok)
 		app_working_dir();
 	return ok;
@@ -1086,6 +1182,80 @@ static void boot_note(const char *stage)
 	puts(stage);
 	fflush(stdout);
 }
+
+#define LAUNCHER_DOL XI_WII_DIR "/boot.dol"
+
+/*
+ * Reads the launcher into MEM2 for start_next_dol, with the arguments it
+ * gave the game before its settings', which start at --game. Returns why it
+ * cannot, or NULL.
+ */
+static const char *load_launcher(void)
+{
+	const char *av[ARGS_MAX + 2];
+	int n = 0;
+
+	av[n++] = LAUNCHER_DOL;
+	for (int i = 0; i < g_argc && strcmp(g_argv[i], "--game"); ++i)
+		av[n++] = g_argv[i];
+	av[n++] = XI_L_USB_MISSING;
+	g_next_line_used =
+		xi_dol_cmdline(g_next_line, sizeof(g_next_line), n, av);
+	if (!g_next_line_used)
+		return "the arguments do not fit";
+
+	FILE *f = fopen(LAUNCHER_DOL, "rb");
+
+	if (!f)
+		return LAUNCHER_DOL " is not on the card";
+
+	long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+
+	fseek(f, 0, SEEK_SET);
+	uintptr_t at = ((uintptr_t)SYS_GetArena2Lo() + 31u) & ~(uintptr_t)31u;
+	uint8_t *buf = (uint8_t *)at;
+
+	if (size < 0x100 ||
+	    at + (uintptr_t)size > (uintptr_t)SYS_GetArena2Hi()) {
+		fclose(f);
+		return "the launcher does not fit in MEM2";
+	}
+	SYS_SetArena2Lo(buf + size);
+
+	size_t got = fread(buf, 1, (size_t)size, f);
+
+	fclose(f);
+	if (got != (size_t)size)
+		return "the launcher could not be read";
+
+	const char *why = xi_dol_check(buf, (uint32_t)size, (uint32_t)at);
+
+	if (why)
+		return why;
+	if (!xi_dol_put_args(buf, (uint32_t)size, XI_DOL_ARGS_AT,
+			     g_next_line_used))
+		return "the launcher has no argument block";
+	g_next_size = (uint32_t)size;
+	g_next_dol = buf;
+	return NULL;
+}
+
+/* The game is on a USB drive that is not there: the launcher says so. */
+static void __attribute__((noreturn)) back_to_launcher(void)
+{
+	const char *why = load_launcher();
+
+	boot_note("The USB drive with the game was not found");
+	if (why)
+		xi_logf("no USB drive, and the launcher did not start: %s",
+			why);
+	else
+		xi_logf("no USB drive: back to the launcher");
+	__io_usbstorage.shutdown();
+	USB_Deinitialize();
+	xi_wii_finish(1, why != NULL);
+	exit(1);
+}
 #endif
 
 /*
@@ -1199,6 +1369,8 @@ void xi_wii_start(int argc, char **argv, const char *log_name)
 #endif
 	}
 	g_argv[g_argc] = NULL;
+#if defined(__wii__)
+#endif
 	const char *net = xi_wii_arg("net");
 
 	if (net)
@@ -1209,6 +1381,8 @@ void xi_wii_start(int argc, char **argv, const char *log_name)
 #if defined(__wii__)
 	g_card_ok = sd;
 	xi_logf("%s", g_mount_text);
+	if (*g_usb_text)
+		xi_logf("%s", g_usb_text);
 	{
 		char way[400];
 
@@ -1236,6 +1410,9 @@ void xi_wii_start(int argc, char **argv, const char *log_name)
 	if (g_sd.kind == 2)
 		wl_platform_fs_sd_report();
 #endif
+	/* newlib crashes on some calls to a device that is not mounted. */
+	if (g_usb_missing)
+		back_to_launcher();
 #endif
 }
 
@@ -1415,11 +1592,11 @@ static void finish_new(int code, int wait_button)
 	xi_wii_exit_stage(XI_EXIT_STREAM, XI_EXIT_OK, NULL);
 	if (wait_button)
 		hold_for_button();
-	if (!g_have_stub || !g_card_ok || !pager ||
+	if (!xi_wii_has_loader() || !g_card_ok || !pager ||
 	    !env_on("FFXI_WII_EXITCARD", 1))
 		xi_wii_exit_stage(
 			XI_EXIT_CARD, XI_EXIT_WARN,
-			!g_have_stub ?
+			!xi_wii_has_loader() ?
 				"skipped (no stub: exit() closes the files)" :
 			!g_card_ok ? "skipped (no card)" :
 			!pager	   ? "skipped (the pager's lock not held)" :
@@ -1457,7 +1634,7 @@ static void finish_new(int code, int wait_button)
 	/* Stage 6. */
 	xi_wii_wpad_shutdown(env_ms("FFXI_WII_EXIT_WPAD_MS", 3000));
 	/* Dolphin booting the DOL itself: nothing to go back to. */
-	if (!g_have_stub)
+	if (!xi_wii_has_loader())
 		exit(code);
 	/*
 	 * Read these now: getenv takes newlib's lock, which cannot be waited
@@ -1516,7 +1693,7 @@ void xi_wii_finish(int code, int wait_button)
 	 * every open file, the game's included, while one of its threads may
 	 * be stalled in a read holding the card's lock.
 	 */
-	if (g_have_stub) {
+	if (xi_wii_has_loader()) {
 		VIDEO_SetBlack(true);
 		VIDEO_Flush();
 		SYS_ResetSystem(SYS_SHUTDOWN, 0, 0);

@@ -168,6 +168,7 @@ static int g_trace = -1;
 
 void (*thunk_timer)(uint64_t ns);
 void (*thunk_scope)(const char *name, int enter);
+void (*thunk_seen)(const char *name, uint32_t from, uint64_t ns);
 uint32_t thunk_prof_thread;
 static _Thread_local int t_depth;
 
@@ -360,6 +361,7 @@ int thunk_dispatch(Guest *g, uint32_t target)
 	 * wait), and the leave must not read the cleared pointer.
 	 */
 	void (*scope)(const char *, int) = thunk_scope;
+	void (*seen)(const char *name, uint32_t from, uint64_t ns);
 	int r;
 
 	if (target < THUNK_BASE || (off & (THUNK_STRIDE - 1u)))
@@ -367,8 +369,21 @@ int thunk_dispatch(Guest *g, uint32_t target)
 	idx = off / THUNK_STRIDE;
 	if (idx >= g_count)
 		return 0;
-	if (!scope)
+#ifdef FFXI_WII
+	if (rt_load32_relaxed(&gt_loader_wants))
+		gt_call_point();
+#endif
+	seen = thunk_seen;
+	if (!scope && !seen)
 		return dispatch(g, target, idx);
+	if (!scope) {
+		const uint32_t from = rd32(g->esp);
+		const uint64_t t0 = rt_monotonic_ns();
+
+		r = dispatch(g, target, idx);
+		seen(g_thunks[idx].name, from, rt_monotonic_ns() - t0);
+		return r;
+	}
 	scope(g_thunks[idx].name, 1);
 	r = dispatch(g, target, idx);
 	scope(g_thunks[idx].name, 0);

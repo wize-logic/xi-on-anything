@@ -1,4 +1,5 @@
 #include "zone_time.h"
+#include "gthread.h"
 #include "runtime.h"
 
 enum { IDLE, MIXED_FRAME, WAIT_LOADING, WAIT_TERRAIN };
@@ -61,6 +62,7 @@ void xi_zone_time_packet(uint16_t id, const uint8_t *packet, size_t len,
 	xi_zone_time_pending = IDLE;
 	if (id == 0x00a) {
 		++visit;
+		gt_share_visit(visit);
 		zone = len >= 0x32 ? packet[0x30] | packet[0x31] << 8 : -1;
 		start_ms = receipt_ms;
 		xi_zone_time_pending = MIXED_FRAME;

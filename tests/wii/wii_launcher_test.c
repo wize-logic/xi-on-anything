@@ -196,6 +196,10 @@ static void args(void)
 	      xi_l_own_arg("FFXI_WII_LAUNCHER=0") && !xi_l_own_arg("--game"));
 	CHECK(xi_l_own_arg("FFXI_WII_GAME_DOL=sd:/x.dol") &&
 	      !xi_l_own_arg("FFXI_WII_TIMEOUT=0"));
+	static char *const back[] = { "FFXI_WII_LAUNCHER=0", XI_L_USB_MISSING };
+
+	CHECK(xi_l_own_arg(XI_L_USB_MISSING) && xi_l_usb_missing(2, back) &&
+	      !xi_l_usb_missing(1, back) && xi_l_menu_wanted(2, back));
 	static char *const off[] = { "net=x:1", "FFXI_WII_LAUNCHER=0" };
 
 	CHECK(xi_l_menu_wanted(0, off) == 1 && xi_l_menu_wanted(1, off) == 1 &&

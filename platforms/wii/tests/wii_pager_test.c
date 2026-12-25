@@ -1561,7 +1561,8 @@ int xi_pager_test(int *passed, int *failed)
 		      (unsigned int)(nbad() - b0));
 		/*
 		 * A free merged into a larger free block discards only the
-		 * pages it gave back.
+		 * pages it gave back, and of those not the first, which the
+		 * game may still read (page_discard.h freed_head).
 		 */
 		if (mode == XI_MMU_DISCARD_ON) {
 			/* Brings some of them into frames. */
@@ -1576,8 +1577,10 @@ int xi_pager_test(int *passed, int *failed)
 				     (g_rd + DPAGES) * PAGE, gave, gave_end);
 			for (uint32_t p = g_rd + 1u; p < g_rd + DPAGES; ++p) {
 				xi_mmu_page_info(p * PAGE, &pi);
-				int in = p >= g_rd + 10u && p <= g_rd + 12u;
+				int in = p >= g_rd + 11u && p <= g_rd + 12u;
 
+				if (p == g_rd + 10u)
+					continue;
 				if (in) {
 					gone += pi.flags == XI_MMU_PF_FREED &&
 						!pi.frame && !pi.slot;
@@ -1588,8 +1591,8 @@ int xi_pager_test(int *passed, int *failed)
 			}
 			b0 = nbad();
 			verify_range(g_rd, g_rd + DPAGES, "main");
-			check(gone == 3u && left == DPAGES - 4u && nbad() == b0,
-			      "discard: merged into a larger free block, only the three pages it gave back went (%u; %u others kept)",
+			check(gone == 2u && left == DPAGES - 4u && nbad() == b0,
+			      "discard: merged into a larger free block, only the pages it gave back went, but for the first (%u; %u others kept)",
 			      (unsigned int)gone, (unsigned int)left);
 			for (uint32_t p = g_rd + 10u; p <= g_rd + 12u; ++p)
 				fill_page(p, TAG_FILL);

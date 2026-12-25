@@ -11,10 +11,11 @@
  * touch along with its neighbours. A touch of an uncommitted page goes to
  * libogc's handler (the crash screen), like an access violation on Windows.
  *
- * Code, EAs 0x20000000..0x3FFFFFFF (XI_MMU_CODE), is the `xicode` section,
- * linked there and kept in a file, not in the DOL. An instruction fetch from a
- * page with no frame (an ISI) reads it into the code pool and maps it read
- * only. Code never changes, so taking a code frame back just drops it.
+ * Code, EAs 0x7F000000..0x7FFFFFFF (XI_MMU_CODE), is the `xicode` section,
+ * linked there and kept in a file, not in the DOL. That close to MEM1, a
+ * branch reaches it from .text and back with no stub. An instruction fetch
+ * from a page with no frame (an ISI) reads it into the code pool and maps it
+ * read only. Code never changes, so taking a code frame back just drops it.
  *
  * A first touch that has a free frame and nothing to read is served inside
  * the exception (the fast path). Anything that waits for the card is served
@@ -51,7 +52,8 @@
 
 #define XI_MMU_PAGE 4096u
 #define XI_MMU_WINDOW 0x20000000u /* data EAs 0 .. 512 MB */
-#define XI_MMU_CODE 0x20000000u /* code EAs from here, up to 0x40000000 */
+#define XI_MMU_CODE 0x7F000000u /* code EAs from here, up to MEM1 */
+#define XI_MMU_CODE_MAX 0x01000000u
 
 /*
  * Sets up the page table and the data frame pool (frame_bytes of MEM2, rounded
@@ -78,6 +80,31 @@ int xi_mmu_code_init(const char *path, uint32_t code_bytes,
 		     uint32_t pool_bytes);
 
 /*
+ * Code paging without a file. The region's bytes are at blob, in MEM1 on a
+ * page, where the loader put them. Called before xi_mmu_init, which moves them
+ * to the swap file and gives the memory to the guest, less pool_bytes for code
+ * frames. When it cannot, or with FFXI_WII_CODEPAGE=0, the code runs from
+ * where it is and nothing is gained.
+ */
+void xi_mmu_code_blob(void *blob, uint32_t bytes, uint32_t pool_bytes);
+
+/*
+ * The game's (tools/build_wii.py host --page-code): the bounds of the section
+ * xicode, linked in the code region, and where the DOL loads its bytes, after
+ * the .bss. NULL in a program built without it.
+ */
+extern char xi_code_start[] __attribute__((weak));
+extern char xi_code_end[] __attribute__((weak));
+extern char xi_code_blob[] __attribute__((weak));
+/* Where the heap starts in MEM1. The room before it goes to the frames. */
+extern char xi_heap1_start[] __attribute__((weak));
+
+#define XI_MMU_CODE_NONE 0
+#define XI_MMU_CODE_FILE 1
+#define XI_MMU_CODE_SWAP 2
+#define XI_MMU_CODE_KEPT 3
+
+/*
  * Commit: pages become valid (zero on their first touch). Decommit: their
  * frames and swap copies go, and the pages fault again. Both take whole pages
  * and any thread.
@@ -85,6 +112,8 @@ int xi_mmu_code_init(const char *path, uint32_t code_bytes,
 int xi_mmu_commit(uint32_t ea, uint32_t size);
 void xi_mmu_decommit(uint32_t ea, uint32_t size);
 int xi_mmu_committed(uint32_t ea);
+/* Whether ea's page has a frame now: touching it costs no card read. */
+int xi_mmu_resident(uint32_t ea);
 
 /*
  * The guest heap freed a block (host/host64.c heap_free hooks). [start, end)
@@ -99,6 +128,38 @@ int xi_mmu_committed(uint32_t ea);
 void xi_mmu_freed(uint32_t start, uint32_t end, uint32_t gave,
 		  uint32_t gave_end);
 int xi_mmu_discard_mode(void); /* XI_MMU_DISCARD_* (OFF without the pager) */
+
+/*
+ * Zeroes whole pages [ea, ea + size) without reading them back from the card
+ * (FFXI_WII_GHEAP_OFFPAGE). A page with no frame loses its swap copy, so its
+ * next touch gets a zero page. A resident page is cleared in its frame.
+ * Pinned, busy, cleaning and file-backed pages are cleared by an ordinary
+ * write. Returns the pages zeroed unread, or -1 if the pager cannot (not
+ * ready, shutting down, or not whole pages): the caller clears them then.
+ * Takes the slow path's lock, so callers must not hold it.
+ */
+int xi_mmu_zero(uint32_t ea, uint32_t size);
+
+/*
+ * File-backed pages (FFXI_WII_FILEPAGES). A whole-page span of guest memory
+ * that a read of an unchanging file would fill takes its contents from the
+ * file instead: the first touch of a page reads it, and the clock drops it
+ * unwritten while it is unchanged. A change makes it an ordinary page.
+ *
+ * read: size bytes of handle h from offset into host memory, 1 when done.
+ * close: the pager is done with h. Set once, before any map.
+ *
+ * xi_mmu_file_map maps size bytes at ea (both whole pages) to h's bytes from
+ * offset, dropping what the pages held. Returns 1 and owns h, or 0 when it
+ * cannot (no pager, a page pinned or in motion, every range in use): the
+ * caller reads the span itself and keeps h.
+ */
+struct XiMmuFileOps {
+	int (*read)(void *h, uint64_t offset, void *dst, uint32_t size);
+	void (*close)(void *h);
+};
+void xi_mmu_file_ops(const struct XiMmuFileOps *ops, uint32_t ahead);
+int xi_mmu_file_map(uint32_t ea, uint32_t size, void *h, uint64_t offset);
 
 /*
  * Pinned pages are never taken back (buffers the hardware reads); pinning maps
@@ -128,6 +189,7 @@ struct XiMmuStats {
 	/* ... whose PTE named another frame (a bug) */
 	uint32_t dup_bad;
 	uint32_t code_frames, code_faults, code_reclaimed; /* the code pool */
+	uint32_t code_read, code_mode; /* pages read; XI_MMU_CODE_* */
 	uint32_t htab_bytes;
 	/* the hardware keeps the referenced / changed bits (checked at init) */
 	uint8_t hw_ref, hw_change;
@@ -200,6 +262,14 @@ struct XiMmuStats {
 	uint32_t clean_yields, clean_frozen, clean_dead, clean_cmd_max_ms;
 	uint32_t reclaim_waited, reclaim_clean;
 	uint64_t clean_ns, clean_lock_ns;
+	/*
+	 * File-backed pages: spans mapped (and refused) and their pages,
+	 * file reads, the pages they brought, their time, and pages dropped
+	 * unwritten or changed (so written like any other).
+	 */
+	uint32_t file_maps, file_refused, file_mapped, file_reads, file_read;
+	uint32_t file_dropped, file_changed, file_reclaims, file_short;
+	uint64_t file_ns;
 };
 /*
  * The write-behind cleaner (clean_ahead.h): a low-priority thread that writes
@@ -295,6 +365,18 @@ struct XiMmuPage {
 	uint32_t committed, frame, flags, slot, ptes, w1[4], frame_phys;
 };
 int xi_mmu_page_info(uint32_t ea, struct XiMmuPage *out);
+
+/*
+ * FFXI_WII_FAULTRING=1: every slow data fault's address, the code address
+ * that made it, its region (XI_REG_*) and its time under the pager's lock.
+ * xi_mmu_faults takes up to max of them, oldest first, and says how many
+ * were lost to a full ring since the last call.
+ */
+struct XiMmuFault {
+	uint32_t ea, pc, us, region;
+};
+void xi_mmu_fault_ring(int on);
+uint32_t xi_mmu_faults(struct XiMmuFault *out, uint32_t max, uint32_t *lost);
 
 /*
  * Checks the whole page table against the pager's tables, with interrupts off

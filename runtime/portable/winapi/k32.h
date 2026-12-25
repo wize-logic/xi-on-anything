@@ -35,6 +35,14 @@ struct k32_reads {
 };
 extern struct k32_reads k32_reads;
 
+/*
+ * FFXI_FILE_LOG_KB=<n> logs each file opened for reading of n KB or more,
+ * and keeps the last one, so a big heap ask can name the file behind it.
+ * k32_last_big_file gives that file's path from the game folder on, its
+ * size and when it opened, in ms (the low 32 bits); 0 when none.
+ */
+int k32_last_big_file(char *path, size_t n, uint64_t *size, uint64_t *ms);
+
 /* A DWORD value by full path ("HKEY_LOCAL_MACHINE\SOFTWARE\..."), for the host; 1 if found. */
 int reg_get_dword(const char *path, const char *name, uint32_t *out);
 /* A string value, the same way (NUL-terminated, truncated to n). */

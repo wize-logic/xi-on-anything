@@ -82,9 +82,12 @@ int xi_l_game_args(int argc, char *const *in, const struct XiLSettings *s,
 		   size_t cap);
 /*
  * An argument for the launcher, not the game: FFXI_WII_LAUNCHER=...,
- * FFXI_WII_UPDATE...=... or FFXI_WII_GAME_DOL=....
+ * FFXI_WII_UPDATE...=..., FFXI_WII_GAME_DOL=... or XI_L_USB_MISSING.
  */
 int xi_l_own_arg(const char *a);
+/* The game gives this when it starts the launcher for want of the drive. */
+#define XI_L_USB_MISSING "FFXI_WII_USB_MISSING=1"
+int xi_l_usb_missing(int argc, char *const *argv);
 /* FFXI_WII_LAUNCHER=0: no menu, start the game with settings.ini's settings. */
 int xi_l_menu_wanted(int argc, char *const *argv);
 
@@ -100,6 +103,8 @@ int xi_l_menu_wanted(int argc, char *const *argv);
 #define XI_DOL_ARGS_ROOM 0x8000u
 #define XI_DOL_GO_AT 0x817F0000u /* where go.S runs */
 #define XI_DOL_GO_ROOM 0x1000u
+/* loader/go.S */
+extern const uint8_t xi_go[], xi_go_end[];
 /*
  * NULL when the DOL (size bytes, copied at copy_at) can start: every section
  * inside the file and in memory (MEM1 from 0x80003400 up to the command line,
@@ -223,6 +228,7 @@ struct XiLauncher {
 	int dirty; /* the settings differ from the card's copy */
 	int have_usb; /* usb: is mounted, the game folder's other place */
 	int have_update; /* the updater is linked */
+	int usb_missing; /* the game came back without its USB drive */
 	/*
 	 * Play asked for something missing (account, password, host): go on
 	 * to start the game once the keyboard is done.

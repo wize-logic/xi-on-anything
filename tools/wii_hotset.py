@@ -17,11 +17,21 @@ ran in it), the union over the run, and the hot set: the functions that ran
 in the most windows, the smallest first among equals, up to --budget-mb.
 --out gets the hot set as "module name" lines, in the order the Wii's link
 takes them: resident in MEM1, the rest paged from the code region.
+
+  python3 tools/wii_hotset.py --keep platforms/wii/layout/keep-BUILD.txt
+      --sets run1.txt run2.txt --host build/wii/be-game/host64_native-sets
+      [--order platforms/wii/layout/markets-BUILD.ld]
+
+--keep writes the list that `tools/build_wii.py host --page-code` takes: every
+translated function that ran in any window of any run, and those that --order
+names. The runs come from the be-game client, built with
+XI_GEN_CFLAGS=-finstrument-functions.
 """
 import argparse
 import collections
 import glob
 import os
+import re
 import subprocess
 import sys
 
@@ -111,13 +121,44 @@ def read_windows(path, by_addr, base, sizes):
     return windows, unknown
 
 
+def write_keep(a):
+    """The functions that ran in a.sets or are in a.order, to a.keep."""
+    by_addr, base = host_names(a.host)
+    ran = collections.Counter()
+    for path in a.sets:
+        before = len(ran)
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                parts = line.split()
+                if not parts or parts[0] != 'W':
+                    continue
+                for off in parts[3:]:
+                    o = int(off, 16)
+                    o -= (1 << 64) if o >= 1 << 63 else 0
+                    for n in by_addr.get(base + o, []):
+                        if re.fullmatch(r'f_[0-9a-f]{8}', n):
+                            ran[n] += 1
+        print(f'{path}: {len(ran) - before} functions the others lack')
+    order = set()
+    if a.order:
+        with open(a.order, encoding='utf-8') as f:
+            order = set(re.findall(r'\.text\.(f_[0-9a-f]{8})\)', f.read()))
+    names = sorted(order | set(ran))
+    with open(a.keep, 'w', encoding='utf-8') as f:
+        f.write('# The game functions that stay in memory '
+                '(tools/wii_hotset.py --keep).\n')
+        f.write(''.join(n + '\n' for n in names))
+    print(f'wrote {a.keep}: {len(names)} functions, '
+          f'{len(order - set(ran))} of them from the order alone')
+
+
 def mb(n):
     return n / 1048576.0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
-    ap.add_argument('--sets', required=True)
+    ap.add_argument('--sets', required=True, nargs='+')
     ap.add_argument('--host', required=True)
     ap.add_argument('--opt', default='Os')
     ap.add_argument('--budget-mb', type=float, default=10.0)
@@ -128,7 +169,15 @@ def main():
                     'sign-in)')
     ap.add_argument('--out',
                     default=os.path.join(str(tc.OUT), 'hot_functions.txt'))
+    ap.add_argument('--keep', help='write the functions that ran here')
+    ap.add_argument('--order', help='with --keep: an order file\'s, too')
     a = ap.parse_args()
+    if a.keep:
+        write_keep(a)
+        return
+    if len(a.sets) > 1:
+        ap.error('one file of --sets, unless with --keep')
+    a.sets = a.sets[0]
     tc.require()
 
     by_addr, base = host_names(a.host)

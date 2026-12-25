@@ -62,6 +62,16 @@ static inline uint32_t load32_sc(const uint32_t *p)
 #define QUANTUM_NS 1000000ull
 #define GAME_QUANTUM_NS 8000000ull
 static RT_TLS uint64_t t_quantum_ns;
+#ifdef FFXI_WII
+/* FFXI_WII_LOADSHARE (gt_loader) */
+#define LOADER_QUANTUM_NS 1000000ull
+static RT_TLS int t_loader;
+static RT_TLS uint64_t t_let_go_at;
+uint32_t gt_loader_wants;
+static int g_share_mode, g_share, g_call_points;
+/* Written with the lock held. */
+static struct GtLoaderStats g_loader;
+#endif
 
 static RT_TLS uint64_t t_wait_ns; /* gt_wait_ns */
 static RT_TLS const char *
@@ -265,6 +275,67 @@ static void bar_lock(int game)
 		t_wait_ns += rt_monotonic_ns() - w0;
 }
 
+#ifdef FFXI_WII
+void gt_loader(void)
+{
+	t_loader = 1;
+}
+
+/*
+ * The game called into the host while a marked thread waits. The ends of the
+ * game's loops are where it pauses, and native code has taken the place of most
+ * of those, so a waiter's millisecond became 3.7 in San d'Oria. A call is as
+ * good a place: the host has begun nothing yet.
+ */
+void gt_call_point(void)
+{
+	static RT_TLS unsigned int skip;
+
+	if (!g_call_points || !t_held || t_noyield ||
+	    t_quantum_ns != GAME_QUANTUM_NS || (++skip & 3u) ||
+	    !__atomic_load_n(&g_share, __ATOMIC_RELAXED) ||
+	    rt_monotonic_ns() - g_acquired_at < LOADER_QUANTUM_NS)
+		return;
+	gt_unlock();
+	gt_lock();
+}
+
+void gt_share_visit(uint32_t visit)
+{
+	if (g_share_mode == 2)
+		__atomic_store_n(&g_share, (int)(visit & 1u), __ATOMIC_RELAXED);
+}
+
+void gt_loader_stats(struct GtLoaderStats *s)
+{
+	s->waits = __atomic_load_n(&g_loader.waits, __ATOMIC_RELAXED);
+	s->wait_us = __atomic_load_n(&g_loader.wait_us, __ATOMIC_RELAXED);
+	s->held_us = __atomic_load_n(&g_loader.held_us, __ATOMIC_RELAXED);
+	s->free_us = __atomic_load_n(&g_loader.free_us, __ATOMIC_RELAXED);
+	s->longest_us =
+		__atomic_exchange_n(&g_loader.longest_us, 0, __ATOMIC_RELAXED);
+	s->share = __atomic_load_n(&g_share, __ATOMIC_RELAXED);
+}
+
+/* A marked thread's turn: asked for at t0, had now. */
+static void loader_note(uint64_t t0)
+{
+	uint32_t us = (uint32_t)((rt_monotonic_ns() - t0) / 1000u);
+
+	__atomic_store_n(&g_loader.waits, g_loader.waits + 1u,
+			 __ATOMIC_RELAXED);
+	__atomic_store_n(&g_loader.wait_us, g_loader.wait_us + us,
+			 __ATOMIC_RELAXED);
+	if (us > g_loader.longest_us)
+		__atomic_store_n(&g_loader.longest_us, us, __ATOMIC_RELAXED);
+	if (t_let_go_at)
+		__atomic_store_n(&g_loader.free_us,
+				 g_loader.free_us +
+					 (uint32_t)((t0 - t_let_go_at) / 1000u),
+				 __ATOMIC_RELAXED);
+}
+#endif
+
 void gt_lock(void)
 {
 	const int is_game = t_quantum_ns == GAME_QUANTUM_NS;
@@ -289,12 +360,24 @@ void gt_lock(void)
 
 	if (game)
 		plat_atomic_add32(&g_game_waits, 1);
+#ifdef FFXI_WII
+	uint64_t asked = t_loader ? rt_monotonic_ns() : 0;
+
+	if (t_loader)
+		plat_atomic_add32(&gt_loader_wants, 1);
+#endif
 	plat_atomic_add32(&rt_lock_contended, 1);
 	if (fifo)
 		fifo_lock();
 	else
 		bar_lock(is_game);
 	plat_atomic_add32(&rt_lock_contended, (uint32_t)-1);
+#ifdef FFXI_WII
+	if (t_loader) {
+		plat_atomic_add32(&gt_loader_wants, (uint32_t)-1);
+		loader_note(asked);
+	}
+#endif
 	t_held = 1;
 	g_acquired_at = rt_monotonic_ns();
 	t_hold_in = NULL;
@@ -350,6 +433,16 @@ void gt_unlock(void)
 			g_long_hold.in = t_hold_in,
 			g_long_hold.in_ns = t_hold_in_ns;
 	}
+#ifdef FFXI_WII
+	if (t_loader) {
+		t_let_go_at = rt_monotonic_ns();
+		__atomic_store_n(&g_loader.held_us,
+				 g_loader.held_us + (uint32_t)((t_let_go_at -
+								g_acquired_at) /
+							       1000u),
+				 __ATOMIC_RELAXED);
+	}
+#endif
 	t_held = 0;
 	if (!lock_fifo()) {
 		plat_atomic_cas32(&g_word, 1, 0);
@@ -421,6 +514,18 @@ void gt_restore(const GtSaved *s)
 		gt_lock();
 }
 
+/* How long this thread may keep the lock while another waits. */
+static uint64_t quantum_ns(void)
+{
+#ifdef FFXI_WII
+	if (t_quantum_ns == GAME_QUANTUM_NS &&
+	    __atomic_load_n(&g_share, __ATOMIC_RELAXED) &&
+	    load32_sc(&gt_loader_wants))
+		return LOADER_QUANTUM_NS;
+#endif
+	return t_quantum_ns ? t_quantum_ns : QUANTUM_NS;
+}
+
 /*
  * Called from loop back edges while another thread waits, one in
  * RT_SAFEPOINT_EVERY of a function's. The clock is read only every 4th call.
@@ -433,9 +538,7 @@ static void yield_if_due(void)
 	static RT_TLS unsigned t_skip;
 
 	if (!t_held || t_noyield || !load32_sc(&rt_lock_contended) ||
-	    (++t_skip & 3u) ||
-	    rt_monotonic_ns() - g_acquired_at <
-		    (t_quantum_ns ? t_quantum_ns : QUANTUM_NS))
+	    (++t_skip & 3u) || rt_monotonic_ns() - g_acquired_at < quantum_ns())
 		return;
 	uint32_t seq = load32_sc(&g_seq);
 
@@ -469,6 +572,13 @@ void gt_init(void)
 	(void)lock_fifo();
 	(void)gt_spin_yields();
 	t_quantum_ns = GAME_QUANTUM_NS;
+#ifdef FFXI_WII
+	e = getenv("FFXI_WII_LOADSHARE");
+	g_share_mode = e ? atoi(e) : 0;
+	g_share = g_share_mode != 0;
+	e = getenv("FFXI_WII_CALLPOINTS");
+	g_call_points = !e || strcmp(e, "0");
+#endif
 	rt_set_yield(yield_if_due);
 }
 

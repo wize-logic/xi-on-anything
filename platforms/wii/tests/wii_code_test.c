@@ -1,11 +1,9 @@
 /*
  * Code for the self-test's paged code region check (wii_plat_test.c): 32
- * functions in the section `xicode`, one to a page, linked at 0x20000000
+ * functions in the section `xicode`, one to a page, linked at XI_MMU_CODE
  * (tools/build_wii.py --section-start) and kept in plat_test_code.bin, not in
  * the DOL. The test also reads their instructions as data, which is a data
- * fault on a code page. Built with -mlongcall: the region is too far from the
- * rest of the program for a relative branch. Called only through
- * xi_code_test_fns.
+ * fault on a code page. Called only through xi_code_test_fns.
  */
 #include <stdint.h>
 

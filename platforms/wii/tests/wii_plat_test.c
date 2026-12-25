@@ -308,13 +308,25 @@ static void test_code(void)
 	xi_logf("code region: %u KB at %p", bytes / 1024,
 		(const void *)__start_xicode);
 	check((uintptr_t)__start_xicode == XI_MMU_CODE,
-	      "the code region is linked at 0x20000000");
-	/* 8 frames for 33 pages, so the calls below keep reclaiming them. */
-	int ok = xi_mmu_code_init(XI_WII_DIR "/plat_test_code.bin", bytes,
-				  8 * XI_MMU_PAGE);
-	check(ok, "xi_mmu_code_init with plat_test_code.bin");
-	if (!ok)
+	      "the code region is linked at XI_MMU_CODE");
+	/*
+	 * Fewer frames than pages, so the calls below keep reclaiming them: 8
+	 * from the file, 16 from the swap file (FFXI_WII_CODEPOOL_KB=4).
+	 */
+	if (xi_code_blob) {
+		struct XiMmuStats c;
+
+		xi_mmu_stats(&c);
+		xi_logf("code: mode %u, %u frames", (unsigned int)c.code_mode,
+			(unsigned int)c.code_frames);
+		check(c.code_mode == XI_MMU_CODE_SWAP,
+		      "the program's paged code is in the swap file");
+		check(c.code_frames == 16u, "16 frames are left for it");
+	} else if (!xi_mmu_code_init(XI_WII_DIR "/plat_test_code.bin", bytes,
+				     8 * XI_MMU_PAGE)) {
+		check(0, "xi_mmu_code_init with plat_test_code.bin");
 		return;
+	}
 	uint32_t bad = 0;
 
 	for (int round = 0; round < 3; ++round)
@@ -573,6 +585,8 @@ int main(int argc, char **argv)
 	/* A small pool so the memory checks page: frames=<MB>, default 16. */
 	setenv("FFXI_WII_FRAMES_MB",
 	       xi_wii_arg("frames") ? xi_wii_arg("frames") : "16", 1);
+	/* plat_test_stow: the fewest frames for its paged code */
+	setenv("FFXI_WII_CODEPOOL_KB", "4", 1);
 	if (xi_wii_arg("swap"))
 		setenv("FFXI_WII_SWAP", xi_wii_arg("swap"), 1);
 	/*

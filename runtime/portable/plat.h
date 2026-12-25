@@ -82,6 +82,22 @@ struct PlatWiiDirect {
 
 void plat_wii_direct_set(const struct PlatWiiDirect *ops, uint32_t bounce_kb,
 			 uint32_t bounces);
+/*
+ * File-backed pages for DAT reads into guest memory of min_kb or more, the
+ * pager reading ahead pages at a time (mmu_wii.h xi_mmu_file_map).
+ */
+void plat_wii_file_pages(uint32_t min_kb, uint32_t ahead);
+
+/*
+ * Totals: spans mapped and their KB, pager reads that fell back to libfat,
+ * big guest reads, those of files that may not be mapped (not a DAT, or a
+ * DAT written), maps that failed, and DATs seen opened for writing (past
+ * 64, every DAT counts as written).
+ */
+struct PlatWiiFilePages {
+	uint32_t maps, kb, fallback, big, nopath, failed, written;
+};
+void plat_wii_file_pages_stats(struct PlatWiiFilePages *out);
 
 /* For the way out: threads inside libfat now, and files open for writing. */
 uint32_t plat_wii_files_inside(void);

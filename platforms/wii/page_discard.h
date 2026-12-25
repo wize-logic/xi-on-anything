@@ -126,6 +126,22 @@ static inline uint32_t freed_new_pages(uint32_t mstart, uint32_t mend,
 	return hi - lo;
 }
 
+/*
+ * The game reads an object once more right after it frees it: the task that
+ * ends an effect does (0x10054099). Windows leaves the object's bytes there, so
+ * the pages with the start of what was just freed keep theirs until their
+ * frame is needed. Buburimu crashed without this.
+ */
+#define FREED_HEAD 0x120u
+static inline int freed_head(uint32_t page, uint32_t gave)
+{
+	return page >= gave / FREED_PAGE &&
+	       page <= (gave + FREED_HEAD - 1u) / FREED_PAGE;
+}
+
+/* freed_page()'s discard: the frame kept, as a page of no changes */
+#define FREED_KEEP 2
+
 /* The pager's tables (mmu_wii.c g_flags, g_frame_of, ...) */
 struct FreedTables {
 	uint8_t *flags; /* [page] F_* */
@@ -152,7 +168,8 @@ struct FreedTables {
 
 /*
  * One page of a freed block. With discard, the frame goes back to the pool,
- * the slot to the caller, and the flags become F_FREED alone. Otherwise the
+ * the slot to the caller, and the flags become F_FREED alone. FREED_KEEP leaves
+ * the frame, whose bytes stay readable, with no changes to write. Otherwise the
  * page is only marked F_FREED. The caller drops the page's PTEs before a
  * discard, or after a mark that returns FREED_HAD_FRAME.
  */
@@ -187,14 +204,19 @@ static inline uint32_t freed_page(struct FreedTables *t, uint32_t page,
 		t->flags[page] = (uint8_t)(fl | FREED_F_FREED);
 		return r;
 	}
+	if (t->slot[page]) {
+		*slot_out = t->slot[page];
+		t->slot[page] = 0;
+	}
+	if (f && discard == FREED_KEEP) {
+		/* taken back later, it is dropped and never written */
+		t->flags[page] = (uint8_t)(fl & FREED_F_TAKEN);
+		return r & ~FREED_WAS_TAKEN;
+	}
 	if (f) {
 		t->frame_of[page] = 0;
 		t->page_of[f - 1u] = 0;
 		t->free[(*t->nfree)++] = (uint16_t)(f - 1u);
-	}
-	if (t->slot[page]) {
-		*slot_out = t->slot[page];
-		t->slot[page] = 0;
 	}
 	t->flags[page] = FREED_F_FREED;
 	return r;

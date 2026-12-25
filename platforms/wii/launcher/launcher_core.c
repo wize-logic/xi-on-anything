@@ -221,11 +221,23 @@ int xi_l_own_arg(const char *a)
 {
 	return !strncmp(a, "FFXI_WII_LAUNCHER=", 18) ||
 	       !strncmp(a, "FFXI_WII_UPDATE", 15) ||
-	       !strncmp(a, "FFXI_WII_GAME_DOL=", 18);
+	       !strncmp(a, "FFXI_WII_GAME_DOL=", 18) ||
+	       !strcmp(a, XI_L_USB_MISSING);
+}
+
+int xi_l_usb_missing(int argc, char *const *argv)
+{
+	for (int i = 0; i < argc; ++i)
+		if (argv[i] && !strcmp(argv[i], XI_L_USB_MISSING))
+			return 1;
+	return 0;
 }
 
 int xi_l_menu_wanted(int argc, char *const *argv)
 {
+	/* With no menu the launcher and the game would start each other. */
+	if (xi_l_usb_missing(argc, argv))
+		return 1;
 	for (int i = 0; i < argc; ++i)
 		if (argv[i] && !strcmp(argv[i], "FFXI_WII_LAUNCHER=0"))
 			return 0;

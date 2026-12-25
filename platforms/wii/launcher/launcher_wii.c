@@ -372,6 +372,11 @@ static void draw_menu(const struct XiLauncher *l, int game_found)
 	snprintf(line, sizeof(line),
 		 game_found ? "Game: %s" : "Game folder not found: %s",
 		 l->s.game);
+	if (l->usb_missing) {
+		game_found = 0;
+		snprintf(line, sizeof(line),
+			 "The game could not find the USB drive.");
+	}
 	xl_text_fit(36, 414, game_found ? XL_GREY : XL_RED, line, 568, 0);
 	xl_frame_end(l->cursor == XI_LR_SERVER || l->cursor == XI_LR_REMEMBER ||
 				     l->cursor == XI_LR_WIDE ||
@@ -495,6 +500,8 @@ int xl_menu(struct XiLauncher *l, int had_file)
 				  XI_LA_EXIT :
 				  xi_l_step(l, pressed, g_ptr, g_px, g_py);
 		if (strcmp(checked, l->s.game)) {
+			if (checked[0])
+				l->usb_missing = 0;
 			snprintf(checked, sizeof(checked), "%s", l->s.game);
 			found = exists(l->s.game);
 		}

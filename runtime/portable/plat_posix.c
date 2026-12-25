@@ -350,6 +350,18 @@ static uint32_t frames_kb(const char *swap)
 	return kb;
 }
 
+/* Tells the pager about the rarely used game code, in a build that has it. */
+static void paged_code(void)
+{
+	const char *e = getenv("FFXI_WII_CODEPOOL_KB");
+	int kb = e ? atoi(e) : 0;
+
+	if (xi_code_blob)
+		xi_mmu_code_blob(xi_code_blob,
+				 (uint32_t)(xi_code_end - xi_code_start),
+				 (uint32_t)(kb > 0 ? kb : 512) << 10);
+}
+
 int plat_window(uint32_t size)
 {
 	if (size > XI_MMU_WINDOW)
@@ -366,6 +378,7 @@ int plat_window(uint32_t size)
 	const char *e = getenv("FFXI_WII_FRAMES_MB");
 	uint32_t kb = (e ? (uint32_t)strtoul(e, NULL, 10) : 0) << 10;
 
+	paged_code();
 	if (!kb)
 		kb = frames_kb(swap);
 	return xi_mmu_init(kb << 10, swap);
@@ -1277,6 +1290,7 @@ static uint32_t g_wf_inside, g_wf_writing; /* atomic */
 		EXIT_POINT(); \
 		WF(x);        \
 	})
+#include "fat_folders.h"
 
 uint32_t plat_wii_files_inside(void)
 {
@@ -1627,6 +1641,7 @@ struct PlatFile {
 	uint64_t pos, size; /* the direct read's position and size */
 	uint32_t dhash; /* dat_path_hash of its path */
 	int direct_off; /* read through libfat from now on */
+	char *path; /* a DAT's, for its file-backed pages (and size) */
 #endif
 };
 
@@ -2073,6 +2088,102 @@ void plat_wii_direct_set(const struct PlatWiiDirect *ops, uint32_t bounce_kb,
 	g_direct = ops;
 }
 
+/*
+ * File-backed pages (FFXI_WII_FILEPAGES): a direct read into guest memory of
+ * g_file_pages_min bytes or more maps its whole pages to the DAT
+ * (xi_mmu_file_map). The pager reads them through a handle of its own, as
+ * the game closes its file once the read is done.
+ */
+static uint32_t g_file_pages_min;
+static uint32_t g_file_pages_maps, g_file_pages_kb, g_file_pages_fallback;
+/* big guest reads: all, of files with no path, and maps that failed */
+static uint32_t g_file_pages_big, g_file_pages_nopath, g_file_pages_failed;
+
+/*
+ * One per DAT with mapped pages, shared by its ranges: g_pager_files, under
+ * g_pager_files_lock. The pager's reads need no lock: it reads one at a time.
+ */
+struct PagerFile {
+	void *h; /* a direct handle, or NULL */
+	int fd; /* the handle's, or a libfat descriptor of its own */
+	uint32_t hash, refs;
+	uint64_t size;
+	struct PagerFile *next;
+};
+static struct PagerFile *g_pager_files;
+static pthread_mutex_t g_pager_files_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int pager_file_read(void *p, uint64_t offset, void *dst, uint32_t size)
+{
+	struct PagerFile *pf = (struct PagerFile *)p;
+
+	if (pf->h) {
+		if (g_direct->read(pf->h, offset, dst, size, 0))
+			return 1;
+		plat_atomic_add32(&g_file_pages_fallback, 1);
+	}
+	if (lseek(pf->fd, (off_t)offset, SEEK_SET) != (off_t)offset)
+		return 0;
+	for (uint32_t done = 0; done < size;) {
+		ssize_t r =
+			read(pf->fd, (unsigned char *)dst + done, size - done);
+
+		if (r <= 0)
+			return 0;
+		done += (uint32_t)r;
+	}
+	return 1;
+}
+
+static void pager_file_close(void *p)
+{
+	struct PagerFile *pf = (struct PagerFile *)p;
+
+	pthread_mutex_lock(&g_pager_files_lock);
+	int last = !--pf->refs;
+
+	if (last)
+		for (struct PagerFile **at = &g_pager_files; *at;
+		     at = &(*at)->next)
+			if (*at == pf) {
+				*at = pf->next;
+				break;
+			}
+	pthread_mutex_unlock(&g_pager_files_lock);
+	if (!last)
+		return;
+	if (pf->h)
+		g_direct->close(pf->h);
+	else if (pf->fd >= 0)
+		close(pf->fd);
+	free(pf);
+}
+
+void plat_wii_file_pages(uint32_t min_kb, uint32_t ahead)
+{
+	static const struct XiMmuFileOps ops = { pager_file_read,
+						 pager_file_close };
+
+	if (!min_kb)
+		return;
+	g_file_pages_min = min_kb << 10;
+	xi_mmu_file_ops(&ops, ahead);
+}
+
+void plat_wii_file_pages_stats(struct PlatWiiFilePages *out)
+{
+	out->maps = g_file_pages_maps;
+	out->kb = g_file_pages_kb;
+	out->fallback = g_file_pages_fallback;
+	out->big = g_file_pages_big;
+	out->nopath = g_file_pages_nopath;
+	out->failed = g_file_pages_failed;
+	pthread_mutex_lock(&g_direct_lock);
+	out->written = g_dat_written.full ? DAT_WRITTEN_MAX + 1u :
+					    g_dat_written.n;
+	pthread_mutex_unlock(&g_direct_lock);
+}
+
 /* A pool buffer, made on first use, or -1 if none is free. */
 static int direct_claim(void)
 {
@@ -2110,17 +2221,18 @@ static PlatFile *direct_open(const char *path, int o, uint64_t t_open)
 {
 	int written = 0;
 
-	if (!g_direct)
+	if (!g_direct && !g_file_pages_min)
 		return NULL;
 	if (o != O_RDONLY) {
-		if (dat_is_dat(path)) {
+		/* USER DATs are never read direct: their writes need no note */
+		if (dat_direct_path_ok(path)) {
 			pthread_mutex_lock(&g_direct_lock);
 			dat_written_add(&g_dat_written, dat_path_hash(path));
 			pthread_mutex_unlock(&g_direct_lock);
 		}
 		return NULL;
 	}
-	if (!dat_direct_path_ok(path))
+	if (!g_direct || !dat_direct_path_ok(path))
 		return NULL;
 	pthread_mutex_lock(&g_direct_lock);
 	written = dat_written_has(&g_dat_written, dat_path_hash(path));
@@ -2143,6 +2255,7 @@ static PlatFile *direct_open(const char *path, int o, uint64_t t_open)
 	f->direct = h;
 	f->size = dsize;
 	f->dhash = dat_path_hash(path);
+	f->path = g_file_pages_min ? strdup(path) : NULL;
 	t_error = PLAT_OK;
 	file_trace(path);
 	return f;
@@ -2258,6 +2371,121 @@ static uint32_t direct_read_bounced(PlatFile *f, uint64_t start, void *buf,
 	return done;
 }
 
+/* Maps size bytes of guest memory at lo to f's bytes from offset. */
+static struct PagerFile *pager_file_get(PlatFile *f)
+{
+	uint32_t hash = dat_path_hash(f->path);
+	struct PagerFile *pf;
+
+	pthread_mutex_lock(&g_pager_files_lock);
+	for (pf = g_pager_files; pf; pf = pf->next)
+		if (pf->hash == hash && pf->size == f->size) {
+			++pf->refs;
+			break;
+		}
+	pthread_mutex_unlock(&g_pager_files_lock);
+	if (pf)
+		return pf;
+	pf = (struct PagerFile *)calloc(1, sizeof(*pf));
+	if (!pf)
+		return NULL;
+	pf->fd = -1;
+	pf->h = g_direct ? WF(g_direct->open(f->path, &pf->fd, &pf->size)) :
+			   NULL;
+	if (!pf->h) {
+		struct stat st;
+
+		pf->fd = WF(open(f->path, O_RDONLY));
+		if (pf->fd >= 0 && fstat(pf->fd, &st) == 0)
+			pf->size = (uint64_t)st.st_size;
+	}
+	pf->hash = hash;
+	pf->refs = 1;
+	pthread_mutex_lock(&g_pager_files_lock);
+	pf->next = g_pager_files;
+	g_pager_files = pf;
+	pthread_mutex_unlock(&g_pager_files_lock);
+	if (pf->size && pf->size == f->size)
+		return pf;
+	pager_file_close(pf);
+	return NULL;
+}
+
+/* Maps size bytes of guest memory at lo to f's bytes from offset. */
+static int file_pages_map(PlatFile *f, uintptr_t lo, uint32_t size,
+			  uint64_t offset)
+{
+	struct PagerFile *pf = pager_file_get(f);
+
+	if (!pf)
+		return 0;
+	if (xi_mmu_file_map((uint32_t)lo, size, pf, offset)) {
+		plat_atomic_add32(&g_file_pages_maps, 1);
+		plat_atomic_add32(&g_file_pages_kb, size >> 10);
+		return 1;
+	}
+	pager_file_close(pf);
+	return 0;
+}
+
+/*
+ * FFXI_WII_FILEPAGES_LOG=1: the first 400 big guest reads of DATs, with the
+ * file's offset and the guest address, to see where DAT data goes.
+ */
+static void file_pages_note(PlatFile *f, void *buf, uint32_t n)
+{
+	static int on = -1;
+	static uint32_t left = 400;
+	const char *part;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_WII_FILEPAGES_LOG");
+
+		on = e && !strcmp(e, "1");
+	}
+	if (!on || !f->path || !left)
+		return;
+	--left;
+	part = strstr(f->path, "FINAL FANTASY XI/");
+	part = part ? part + 17 : f->path;
+	uint64_t at = f->direct ? f->pos : (uint64_t)lseek(f->fd, 0, SEEK_CUR);
+
+	xi_logf("[file] guest read %s at %llu, %u KB to %08x", part,
+		(unsigned long long)at, (unsigned int)(n >> 10),
+		(unsigned int)(uintptr_t)buf);
+}
+
+typedef uint32_t (*ReadPart)(PlatFile *f, uint64_t at, void *buf, uint32_t n);
+
+/*
+ * A big DAT read into guest memory (FFXI_WII_FILEPAGES) maps its whole pages
+ * to the file and reads only the part pages at either end, through part.
+ * Returns the bytes done.
+ */
+static uint32_t file_pages_read(PlatFile *f, uint64_t start, void *buf,
+				uint32_t n, ReadPart part)
+{
+	uintptr_t b = (uintptr_t)buf, page = XI_MMU_PAGE;
+	uintptr_t lo = (b + page - 1u) & ~(page - 1u);
+	uintptr_t hi = (b + n) & ~(page - 1u);
+	uint32_t head = (uint32_t)(lo - b), done = 0;
+
+	if (!f->path || n < g_file_pages_min || hi <= lo || b >= XI_MMU_WINDOW)
+		return part(f, start, buf, n);
+	if (head)
+		done = part(f, start, buf, head);
+	if (done < head)
+		return done;
+	if (file_pages_map(f, lo, (uint32_t)(hi - lo), start + head))
+		done += (uint32_t)(hi - lo);
+	else
+		plat_atomic_add32(&g_file_pages_failed, 1);
+	if (done < n)
+		done += part(f, start + done, (unsigned char *)buf + done,
+			     n - done);
+	return done;
+}
+
 /*
  * A sector-direct DAT read. The span is taken from the position under the
  * lock first, so two threads on one handle each get their own span, as
@@ -2299,7 +2527,8 @@ static int64_t direct_read(PlatFile *f, void *buf, uint32_t n)
 			if (ok)
 				done = n;
 		} else {
-			done = direct_read_bounced(f, start, buf, n);
+			done = file_pages_read(f, start, buf, n,
+					       direct_read_bounced);
 		}
 		plat_atomic_add32(&g_wf_read_bytes, done);
 		plat_atomic_add32(&g_wf_d_bytes, done);
@@ -2425,7 +2654,11 @@ PlatFile *plat_file_open(const char *path, int flags)
 	/* Counted until the fstat below is done. */
 	WF_IN();
 #endif
+#ifdef FFXI_WII
+	int fd = folder_open(path, o);
+#else
 	int fd = open(path, o | O_CLOEXEC, 0644);
+#endif
 #ifdef FFXI_WII
 	plat_atomic_add32(&g_wf_opens, 1);
 	plat_atomic_add32(&g_wf_open_us, wf_us(t_open));
@@ -2463,6 +2696,19 @@ PlatFile *plat_file_open(const char *path, int flags)
 		f->writing = 1;
 		plat_atomic_add32(&g_wf_writing, 1u);
 	}
+	struct stat fs;
+
+	if (g_file_pages_min && o == O_RDONLY && dat_direct_path_ok(path) &&
+	    fstat(fd, &fs) == 0 && S_ISREG(fs.st_mode)) {
+		pthread_mutex_lock(&g_direct_lock);
+		int written =
+			dat_written_has(&g_dat_written, dat_path_hash(path));
+		pthread_mutex_unlock(&g_direct_lock);
+		if (!written) {
+			f->path = strdup(path);
+			f->size = (uint64_t)fs.st_size;
+		}
+	}
 #endif
 #if defined(__SWITCH__)
 	if (g_read_prof < 0) {
@@ -2485,12 +2731,56 @@ PlatFile *plat_file_open(const char *path, int flags)
 	return f;
 }
 
+#ifdef FFXI_WII
+/* A libfat read from offset at: the bytes read, short on an error. */
+static uint32_t fd_part(PlatFile *f, uint64_t at, void *buf, uint32_t n)
+{
+	if (WF(lseek(f->fd, (off_t)at, SEEK_SET)) != (off_t)at)
+		return 0;
+	int64_t r = fd_read(f, buf, n, 0);
+
+	return r > 0 ? (uint32_t)r : 0u;
+}
+
+/* A libfat DAT read that may map its pages (FFXI_WII_FILEPAGES). */
+static int64_t fd_read_mapped(PlatFile *f, void *buf, uint32_t n)
+{
+	off_t at = WF(lseek(f->fd, 0, SEEK_CUR));
+
+	if (at < 0)
+		return fd_read(f, buf, n, 0);
+	if ((uint64_t)at >= f->size) {
+		t_error = PLAT_OK;
+		return 0;
+	}
+	if ((uint64_t)n > f->size - (uint64_t)at)
+		n = (uint32_t)(f->size - (uint64_t)at);
+	uint32_t done = file_pages_read(f, (uint64_t)at, buf, n, fd_part);
+
+	if (WF(lseek(f->fd, at + (off_t)done, SEEK_SET)) < 0 || !done) {
+		t_error = PLAT_FAILED;
+		return -1;
+	}
+	t_error = PLAT_OK;
+	return done;
+}
+#endif
+
 int64_t plat_file_read(PlatFile *f, void *buf, uint32_t n)
 {
 #ifdef FFXI_WII
 	EXIT_POINT();
+	if (g_file_pages_min && n >= g_file_pages_min &&
+	    (uintptr_t)buf < XI_MMU_WINDOW) {
+		plat_atomic_add32(&g_file_pages_big, 1);
+		if (!f->path)
+			plat_atomic_add32(&g_file_pages_nopath, 1);
+		file_pages_note(f, buf, n);
+	}
 	if (f->direct)
 		return direct_read(f, buf, n);
+	if (f->path && n >= g_file_pages_min)
+		return fd_read_mapped(f, buf, n);
 	return fd_read(f, buf, n, 0);
 #else
 #if defined(__EMSCRIPTEN__)
@@ -2639,6 +2929,7 @@ void plat_file_close(PlatFile *f)
 	WF_OUT();
 	if (f->writing)
 		plat_atomic_add32(&g_wf_writing, ~0u);
+	free(f->path);
 #else
 #if defined(__EMSCRIPTEN__)
 	if (f->h)
@@ -2676,12 +2967,13 @@ int plat_stat(const char *path, PlatStat *st)
 #endif
 	struct stat s;
 #ifdef FFXI_WII
-	if (WF_CALL(stat(path, &s)) != 0) {
+	if (WF_CALL(folder_stat(path, &s)) != 0) {
 		set_error(path);
 		return 0;
 	}
 	st->is_dir = S_ISDIR(s.st_mode);
-	st->readonly = WF(access(path, W_OK)) != 0;
+	/* (access asks the card for the same bits again) */
+	st->readonly = !(s.st_mode & 0200);
 #else
 	if (stat(path, &s) != 0) {
 		set_error(path);

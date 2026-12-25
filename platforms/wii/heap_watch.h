@@ -22,6 +22,11 @@ struct XiHeapRoom {
 
 void xi_heap_room(struct XiHeapRoom *r);
 /*
+ * Writes one line on the C heap into out: in use, free inside it, and the live
+ * blocks by size. Takes the heap's lock, so the watchdog must not call it.
+ */
+void xi_heap_text(char *out, size_t cap);
+/*
  * Takes zeroed bytes from the top of MEM1's arena, which lies idle once
  * libogc's sbrk has moved to MEM2. Never given back. Returns NULL when fewer
  * than keep bytes would be left.

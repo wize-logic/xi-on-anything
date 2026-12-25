@@ -11,7 +11,10 @@
  */
 #include "heap_watch.h"
 
+#include <errno.h>
 #include <malloc.h>
+#include <reent.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,6 +132,69 @@ static void note_failure(const char *what, size_t n, void *caller)
 			what, (unsigned int)n, caller, (unsigned int)k);
 }
 
+/*
+ * The live blocks by size, to tell a leak from a heap in pieces. strdup's
+ * blocks are counted at their free alone, so a class may read a little low.
+ */
+static const uint32_t SIZE_TOP[] = { 64, 256, 1024, 4096, 16384, UINT32_MAX };
+#define SIZES ARRAY_SIZE(SIZE_TOP)
+static int32_t g_live_n[SIZES], g_live_bytes[SIZES];
+
+static void live_count(void *p, int32_t sign)
+{
+	if (!p)
+		return;
+	const uint32_t n = (uint32_t)malloc_usable_size(p);
+	uint32_t k = 0;
+
+	while (n > SIZE_TOP[k])
+		++k;
+	__atomic_fetch_add(&g_live_n[k], sign, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g_live_bytes[k], sign * (int32_t)n,
+			   __ATOMIC_RELAXED);
+}
+
+void xi_heap_text(char *out, size_t cap)
+{
+	const struct mallinfo mi = mallinfo();
+	struct XiHeapRoom r;
+	size_t n;
+
+	xi_heap_room(&r);
+	n = (size_t)snprintf(
+		out, cap,
+		"[heap] C heap: %u KB in use, %u KB free inside it in %u pieces, MEM2 %u KB unclaimed; live blocks up to 64 bytes, 256, 1 KB, 4 KB, 16 KB, larger:",
+		(unsigned int)mi.uordblks >> 10,
+		(unsigned int)mi.fordblks >> 10, (unsigned int)mi.ordblks,
+		(unsigned int)(r.unclaimed2 >> 10));
+	for (uint32_t k = 0; k < SIZES && n < cap; ++k)
+		n += (size_t)snprintf(out + n, cap - n, " %d KB in %d%s",
+				      (int)(g_live_bytes[k] / 1024),
+				      (int)g_live_n[k],
+				      k + 1 < SIZES ? "," : "");
+}
+
+/*
+ * The last of MEM2 is for small requests. Large ones are caches and draw
+ * buffers that cope with a refusal, and many small ones do not. So the heap
+ * may not grow by a large step into the last SMALL_KEEP bytes.
+ */
+#define SMALL_KEEP (128u << 10)
+#define LARGE_STEP (16u << 10)
+void *__real__sbrk_r(struct _reent *r, ptrdiff_t step);
+void *__wrap__sbrk_r(struct _reent *r, ptrdiff_t step)
+{
+	const uintptr_t left =
+		(uintptr_t)SYS_GetArena2Hi() - (uintptr_t)SYS_GetArena2Lo();
+
+	if (step > (ptrdiff_t)LARGE_STEP &&
+	    left < (uintptr_t)step + SMALL_KEEP) {
+		r->_errno = ENOMEM;
+		return (void *)-1;
+	}
+	return __real__sbrk_r(r, step);
+}
+
 void *__wrap_malloc(size_t n)
 {
 	void *p = __real_malloc(n);
@@ -136,6 +202,7 @@ void *__wrap_malloc(size_t n)
 	if (!p && n)
 		note_failure("malloc", n, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n, __builtin_return_address(0), FROM1);
 	return p;
 }
@@ -146,16 +213,21 @@ void *__wrap_calloc(size_t n, size_t m)
 	if (!p && n && m)
 		note_failure("calloc", n * m, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n * m, __builtin_return_address(0), FROM1);
 	return p;
 }
 void *__wrap_realloc(void *q, size_t n)
 {
+	live_count(q, -1);
 	void *p = __real_realloc(q, n);
 
-	if (!p && n)
+	if (!p && n) {
 		note_failure("realloc", n, __builtin_return_address(0));
+		live_count(q, 1);
+	}
 	low_note();
+	live_count(p, 1);
 	if (p || !n) {
 		big_remove(q);
 		big_add(p, n, __builtin_return_address(0), FROM1);
@@ -169,6 +241,7 @@ void *__wrap_memalign(size_t a, size_t n)
 	if (!p && n)
 		note_failure("memalign", n, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n, __builtin_return_address(0), FROM1);
 	return p;
 }
@@ -180,12 +253,14 @@ void *__wrap_aligned_alloc(size_t a, size_t n)
 	if (!p && n)
 		note_failure("aligned_alloc", n, __builtin_return_address(0));
 	low_note();
+	live_count(p, 1);
 	big_add(p, n, __builtin_return_address(0), FROM1);
 	return p;
 }
 void __wrap_free(void *p)
 {
 	big_remove(p);
+	live_count(p, -1);
 	__real_free(p);
 }
 
