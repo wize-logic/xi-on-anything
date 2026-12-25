@@ -495,6 +495,9 @@ def main():
     ap.add_argument('--hooks', default='', help='name=0xADDR,...: host hook points (see above)')
     ap.add_argument('--wraps', default='', help='name=0xADDR,...: functions the host may replace (see above)')
     ap.add_argument('--patches', default='', help='a JSON file of addon code patches (see above)')
+    ap.add_argument('--keep-returns', default='', dest='keep_returns',
+                    help='0xADDR,...: return addresses the host looks for up '
+                         'the guest stack (wii_abi.py XI_RECOMP_RETS)')
     ap.add_argument('--module', default='',
                     help='a second module (e.g. ffxi for FFXi.dll): functions are named <module>_XXXXXXXX, the '
                          'module has its own relocation delta, and table.c defines RtModule rt_module_<module> '
@@ -703,7 +706,8 @@ MAX_JOBS = 8
 SHARED = ('wii_opaque', 'flags_nf', 'flags_entry_live', 'flags_keep_ret',
           'x87cmp', 'cc_reads', 'cc_keeps', 'x87_summaries', 'x87_abi',
           'x87_unknown_callees', 'ftol_entry', 'ftol_regs', 'rdata',
-          'rdata_ranges', 'ftol_sum', 'regs_w', 'regs_u', 'regs_d')
+          'rdata_ranges', 'ftol_sum', 'regs_w', 'regs_u', 'regs_d',
+          'regs_n', 'regs_walks')
 
 # Each worker builds its own Program, so this works with fork and spawn alike.
 _worker = None
@@ -858,6 +862,9 @@ def setup(args):
                             f'--patches: {group} at {a:#x} is in no function')
                     if group not in patched.setdefault(e, []):
                         patched[e].append(group)
+    prog.regs_patched = set(patched)
+    prog.keep_returns = {int(v, 16) for v in
+                         filter(None, args.keep_returns.split(','))}
     return prog, patched
 
 

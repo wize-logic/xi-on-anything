@@ -11,6 +11,7 @@ it is off unless XI_TRANSLATE_WII=1, and each cut has its own switch:
   XI_RECOMP_FRCW    no precision-control test on x87 results
   XI_RECOMP_RDATA   x87 operands in read-only data as literals
   XI_RECOMP_FTOL    a call of _ftol moves only what _ftol touches
+  XI_RECOMP_ABI, SAVES, ESP, RETS, COND and X87TOP: see wii_abi.py
 
 x86c.FunctionTranslator inherits WiiCuts. recomp.py runs the whole-program
 pre-passes (wii_prepass.py) and stores what they find on its Program, which
@@ -34,6 +35,8 @@ import re
 from capstone import x86_const as X
 
 import flags_across_calls
+import regs_across_calls
+import wii_abi
 
 
 def wii(name, default=None):
@@ -54,6 +57,18 @@ FRCW = wii('XI_RECOMP_FRCW')
 # product with a literal into the next sum on one path.
 RDATA = wii('XI_RECOMP_RDATA', '1' if FRCW else '0')
 FTOL = wii('XI_RECOMP_FTOL')
+ABI = REGS and wii('XI_RECOMP_ABI')
+# wii_abi.py's cuts by name. All but cond and x87top need ABI's analysis.
+ABI_CUTS = {
+    'saves': ABI and wii('XI_RECOMP_SAVES'),
+    'esp': ABI and wii('XI_RECOMP_ESP'),
+    'rets': ABI and wii('XI_RECOMP_RETS'),
+    'cond': wii('XI_RECOMP_COND'),
+    'x87top': wii('XI_RECOMP_X87TOP'),
+    'inline': int(os.environ.get('XI_RECOMP_INLINE', '14' if ABI else '0')
+                  ) if ABI else 0,
+    'poison': ABI and wii('XI_RECOMP_POISON', '0'),
+}
 ON = FLAGS or REGS or X87 or X87CMP or FRCW or RDATA or FTOL
 
 # Emitted x87 statements that use the whole x87 state in g (x86c.py).
@@ -285,7 +300,7 @@ def _backward(n, succ, use, kill):
     return live
 
 
-class WiiCuts:
+class WiiCuts(wii_abi.AbiCuts):
     """The cuts as FunctionTranslator methods. Each instruction is an info:
     (ins, C statements, falls through), in address order."""
 
@@ -350,6 +365,9 @@ class WiiCuts:
                 for m in _WRITE_RE.finditer(s):
                     kill |= FLAG_BIT[m.group(1)]
         return use, kill
+
+    def writes_flags(self, stmts):
+        return any(_WRITE_RE.search(s) for s in stmts)
 
     def flag_liveness(self, infos, ret_reads=False):
         """The flag reads that cross a sync point.
@@ -530,6 +548,40 @@ class WiiCuts:
         return before, [None if before[k] is None else step(k, before[k])
                         for k in range(n)]
 
+    def x87_moved(self, infos):
+        """(before, after): per instruction, how far the top is from g's, or
+        None where paths differ or nothing reaches it. 0: g->top is right."""
+        succ = self.cfg(infos)
+        n = len(infos)
+
+        def step(k, d):
+            ins, stmts, _ = infos[k]
+            text = ' '.join(stmts)
+            if self.is_call(ins, text) or any(t in text for t in X87_WHOLE):
+                return 0
+            if d is None or d and ins.address in self.ctx.hooks:
+                return None  # a hook that runs brings g up to date
+            for m in _X87_DIRTY_TOK.finditer(text):
+                d += {'fpush(': 1, 'fpop(': -1}.get(m.group(0), 0)
+            return d
+
+        e = self._cfg_index.get(self.entry)
+        seen = {} if e is None else {e: 0}
+        work = list(seen)
+        while work:
+            k = work.pop()
+            d = step(k, seen[k])
+            for s in succ[k]:
+                if s not in seen:
+                    seen[s] = d
+                elif seen[s] is None or seen[s] == d:
+                    continue
+                else:
+                    seen[s] = None
+                work.append(s)
+        return ([seen.get(k) for k in range(n)],
+                [step(k, seen[k]) if k in seen else None for k in range(n)])
+
     def x87_after(self, callee):
         """The statements that bring the locals up to date after a call of
         callee (None: indirect)."""
@@ -545,9 +597,10 @@ class WiiCuts:
                 for k in range(max(delta, 0), need + delta)]
         return ' '.join(out + ['X87_CW_LOAD;'])
 
-    def x87_place(self, ins, stmt, slots):
+    def x87_place(self, ins, stmt, slots, moved=None):
         """stmt with its x87 moves through g placed (slots: the ones to
-        store), or None when it has a move this cannot place."""
+        store; moved: x87_moved's), or None when it has a move this cannot
+        place."""
         mn = ins.mnemonic.split(' ')[-1]
         if mn in ('cpuid', 'rdtsc'):
             return stmt  # the host's: it does not touch the x87
@@ -558,8 +611,10 @@ class WiiCuts:
             return stmt
         if len(stores) != 1 or len(loads) > 1:
             return None
-        s = _STORE_RE.sub(
-            lambda m: m.group(0) + f' X87_STORE_M(0x{slots:02X}u);', stmt)
+        store = f' X87_STORE_M(0x{slots:02X}u);'
+        if self.top_kept and moved == 0:
+            store = f' X87_STORE_ST_M(0x{slots:02X}u);' if slots else ''
+        s = _STORE_RE.sub(lambda m: m.group(0) + store, stmt)
         if loads:
             if 'RT_SETJMP' in stmt:
                 after = 'X87_LOAD;'
@@ -613,7 +668,20 @@ class WiiCuts:
                 target in getattr(self.ctx, 'wii_opaque', ()):
             return REGS_ALL, REGS_ALL
         w = (rw[0][target] | 0x10) & 0xFF
+        if self.abi_on():
+            # What it leaves as it was is in U where a caller reads it.
+            return (rw[1][target] | 0x10) & 0xFF | DF, w | DF
         return w | (rw[1][target] & 0xFF) | DF, w | DF
+
+    def abi_on(self):
+        return getattr(self.ctx, 'regs_abi', False)
+
+    def indirect_regs(self):
+        """call_regs of an indirect call."""
+        if self.abi_on():
+            m = regs_across_calls.VOLATILE | DF
+            return m, m
+        return REGS_ALL, REGS_ALL
 
     def ret_regs(self):
         """The registers a return stores: what the function may change for
@@ -622,14 +690,18 @@ class WiiCuts:
         if rw is None or self.entry not in rw[0] or \
                 self.entry in getattr(self.ctx, 'wii_opaque', ()):
             return REGS_ALL
+        if self.abi_on():
+            # What this function put in g itself, reg_masks adds.
+            w = rw[0][self.entry] & self.ctx.regs_n[self.entry]
+            return ((w | 0x10) & 0xFF) | DF
         d = getattr(self.ctx, 'regs_d', {}).get(self.entry, 0xFF)
         return ((rw[0][self.entry] | d | 0x10) & 0xFF) | DF
 
     def reg_events(self, ins, stmts, exits_after):
         """An instruction's statements as events, in order:
           ('seg', reads, writes, sure writes),
-          ('store', registers the target may read, is a return, control
-           comes back after it),
+          ('store', registers the target may read, ends the function,
+           control comes back after it),
           ('load', conditional, registers it may change, registers g has
            after it),
           ('fatal',).
@@ -638,17 +710,33 @@ class WiiCuts:
         ev = []
         if ins.address in self.ctx.hooks:
             ev = [('store', full, False, True), ('load', True, full, full)]
+        abi = self.abi_on()
         call_re = re.compile(r'\bREGS_STORE; %s([0-9a-f]{8})\(g\); '
                              r'REGS_LOAD;' % re.escape(self.ctx.prefix))
+        tail_re = re.compile(r'\bREGS_STORE; (?:%s([0-9a-f]{8})\(g\)|'
+                             r'rt_call_indirect\(g, t\)); return;' %
+                             re.escape(self.ctx.prefix))
         for s in stmts:
             pos = 0
             cond = bool(_COND_RE.search(s))
             r, w, ret = full, full, False
             m = call_re.search(s)
+            t = tail_re.search(s) if abi else None
             if m and not cond and ins.mnemonic == 'call':
                 r, w = self.call_regs(int(m.group(1), 16))
+                if self.esp_known(s):
+                    w &= ~0x10
+            elif abi and ins.mnemonic == 'call' and \
+                    'rt_call_indirect' in s and not cond:
+                r, w = self.indirect_regs()
+            elif t:
+                r, w = self.tail_regs(t.group(1)), 0
+                ret = True
             elif ins.mnemonic.startswith('ret') and 'return;' in s:
                 r, ret = self.ret_regs(), True
+            had = r | w
+            if self.esp_known(s):
+                had |= 0x10
             for m in _SYNC_RE.finditer(s):
                 if m.start() > pos:
                     ev.append(('seg',) + self.reg_segment(s[pos:m.start()]))
@@ -657,15 +745,25 @@ class WiiCuts:
                     back = bool(_LOAD_RE.search(s, m.end()))
                     ev.append(('store', r, ret, back))
                 elif kind in ('LOAD', 'GET'):
-                    ev.append(('load', cond, w, r | w))
+                    ev.append(('load', cond, w, had))
                 else:
                     ev.append(('fatal',))
                 pos = m.end()
             if pos < len(s):
                 ev.append(('seg',) + self.reg_segment(s[pos:]))
         if exits_after:
-            ev.append(('store', full, False, False))
+            nxt = f'{ins.address + ins.size:08x}'
+            ev.append(('store', self.tail_regs(nxt) if abi else full, abi,
+                       False))
         return ev
+
+    def tail_regs(self, target):
+        """The registers a jump out stores (target in hex, or None): what
+        the target reads or changes, and what this function changes for its
+        callers."""
+        t = int(target, 16) if target else None
+        r = self.call_regs(t)[0] if t is not None else self.indirect_regs()[0]
+        return r | self.ret_regs()
 
     def reg_masks(self, infos):
         """Per instruction, the masks of its sync points in order (a store,
@@ -678,14 +776,6 @@ class WiiCuts:
                   for ins, stmts, falls in infos]
         # A return also stores what the function's calls stored: a call may
         # have put a value in g that the function restored later.
-        stored = 0
-        for evs in events:
-            for ev in evs:
-                if ev[0] == 'store' and ev[3]:
-                    stored |= ev[1]
-        events = [[('store', ev[1] | stored, True, False)
-                   if ev[0] == 'store' and ev[2] else ev for ev in evs]
-                  for evs in events]
         e = self._cfg_index.get(self.entry)
         if e is None:
             return None, None
@@ -714,6 +804,14 @@ class WiiCuts:
                 if d_in[s] is None or (d_in[s] | d) != d_in[s]:
                     d_in[s] = d if d_in[s] is None else d_in[s] | d
                     work.append(s)
+        stored = self.regs_stored(infos, events, forward, d_in)
+        if self.abi_on():
+            # A register the function changes for its callers goes back only
+            # where one reads it (ret_regs).
+            stored &= ~getattr(self.ctx, 'regs_w', {}).get(self.entry, 0)
+        events = [[('store', ev[1] | stored, True, False)
+                   if ev[0] == 'store' and ev[2] else ev for ev in evs]
+                  for evs in events]
         d_at = [[] for _ in range(n)]
         for k in range(n):
             if d_in[k] is not None:
@@ -767,7 +865,35 @@ class WiiCuts:
                 elif ev[0] == 'load':
                     seq.append(loads.pop(0))
             masks[k] = seq
+        self.stored_regs = stored
+        self.live_after = {}
+        for k in range(n):
+            if reach[k]:
+                out = 0
+                for s in succ[k]:
+                    out |= l_in[s]
+                self.live_after[infos[k][0].address] = out
         return masks, l_in[e]
+
+    def regs_stored(self, infos, events, forward, d_in):
+        """The registers a call or a hook leaves in g with a value that is
+        not the caller's: a way out puts the caller's back. Those this
+        function put there, and those a callee changes."""
+        stored = 0
+        for k, evs in enumerate(events):
+            if d_in[k] is None:
+                continue
+            at = []
+            forward(k, d_in[k], at)
+            whole = infos[k][0].address in self.ctx.hooks or any(
+                'RT_SETJMP' in s for s in infos[k][1])
+            for ev in evs:
+                d = at.pop(0) if ev[0] in ('store', 'fatal') else 0
+                if ev[0] == 'load':
+                    stored |= ev[2]
+                if ev[0] == 'store' and ev[3]:
+                    stored |= ev[1] if whole or not self.abi_on() else d
+        return stored
 
     # ------------------------------------------------------------ placement
 
@@ -1177,12 +1303,17 @@ class WiiCuts:
               and self.entry not in getattr(ctx, 'flags_keep_ret', ()))
         if getattr(ctx, 'x87cmp', False) and self.uses_x87:
             infos = self.x87cmp_fuse(infos, nf)
+        infos = self.cut_calls(self.inline_calls(self.fuse_conds(infos)))
         plan = plan_of(infos) if self.uses_x87 else None
         place = (self.uses_x87 and plan is None and
                  getattr(ctx, 'x87_mode', '') == 'trim')
         sync = getattr(ctx, 'wii_sync', False)
         regs = sync and getattr(ctx, 'regs_mode', '') == 'trim'
         body = entry_load = None
+        if regs:
+            self.reg_masks(infos)
+            less = self.cut_saves(infos, self.stored_regs, self.live_after)
+            infos = less or infos
         tries = [(place, regs), (place, False), (False, regs),
                  (False, False)]
         for p, r in dict.fromkeys(tries):
@@ -1200,6 +1331,9 @@ class WiiCuts:
             out += ['    REGS_DECL;', f'    {load} X87_LOAD;']
         else:
             out += ['    REGS_DECL;', f'    {load}']
+        if getattr(self, 'cond_locals', None):
+            out.insert(3, '    unsigned ' +
+                       ', '.join(sorted(self.cond_locals)) + ';')
         if self.insns and self.insns[0].address != self.entry:
             out.append(f'    goto L_{self.entry:08x};')
             self.labels.add(self.entry)
@@ -1216,15 +1350,17 @@ class WiiCuts:
             self.used_x87_slots = True
             if frcw:
                 out = [s.replace('fr_cw(x87_cw, ', 'fr_keep(') for s in out]
-            return out
+            return self.cut_fcw(infos, out)
         if not self.uses_x87:
             return out
-        return to_locals(out, place, frcw)
+        return self.cut_fcw(infos, to_locals(out, place, frcw))
 
     def wii_body(self, infos, nf, plan, place, regs, sync):
         """(the body's lines, with labels as (label, ins); the entry's load
         mask), or (None, None) when a move cannot be placed."""
         slots, after = self.x87_dirty(infos) if place else (None, None)
+        moves = self.x87_moved(infos) if place else None
+        self.top_kept = self.keeps_fcw(infos)
         rmasks, entry_load = (self.reg_masks(infos) if regs
                               else (None, REGS_ALL))
         if regs and rmasks is None:
@@ -1240,10 +1376,10 @@ class WiiCuts:
                 raise Unplaceable()
             return self.place_sync(s, specs, regs)
 
-        def put(ins, s, held):
+        def put(ins, s, held, moved):
             if not place:
                 return s
-            r = self.x87_place(ins, s, held or 0)
+            r = self.x87_place(ins, s, held or 0, moved)
             if r is None:
                 raise Unplaceable()
             return r
@@ -1260,7 +1396,8 @@ class WiiCuts:
 
         def exit_line(k, prev, line):
             line = plan.tail(prev.address, line) if plan else line
-            return finish(put(prev, line, after and after[k]))
+            return finish(put(prev, line, after and after[k],
+                              place and moves[1][k]))
 
         body = []
         prev_falls_to = prev = None
@@ -1277,7 +1414,8 @@ class WiiCuts:
                 if plan:
                     stmts = plan.rewrite(ins.address, stmts)
                 elif place:
-                    stmts = [put(ins, s, slots[k]) for s in stmts]
+                    stmts = [put(ins, s, slots[k], moves[0][k])
+                             for s in stmts]
                 hook = self.ctx.hooks.get(ins.address)
                 if hook:
                     # A host hook point (recomp.py --hooks): the host sees
@@ -1292,7 +1430,7 @@ class WiiCuts:
                         line = ('    if (rt_hook_%s) { REGS_STORE; '
                                 'rt_hook_%s(g); REGS_LOAD; }' % (hook, hook))
                     body.append(finish(line))
-                stmts = [finish(s) for s in stmts]
+                stmts = [self.poison(finish(s), ins.address) for s in stmts]
                 body.append(f'    /* {ins.address:08x}: {ins.mnemonic} '
                             f'{ins.op_str} */')
                 if stmts:

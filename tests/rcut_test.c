@@ -340,11 +340,12 @@ static void run_one(const struct rcut_case *c, unsigned char *mem,
 		    unsigned int top, unsigned int cw, uint64_t r, int pc24)
 {
 	static unsigned char ref[MEM];
-	int stopped = 0;
+	static int stopped; /* kept over the longjmp */
 	Guest x, y;
 	double st[8];
 	unsigned int i;
 
+	stopped = 0;
 	for (i = 0; i < 8; ++i)
 		st[i] = (rng() & 1) ? val() : from_bits(rng());
 	put(&x, mem, top, cw, r, st);

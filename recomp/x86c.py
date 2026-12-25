@@ -212,6 +212,10 @@ class FunctionTranslator(wii_cuts.WiiCuts):
         self.labels = set()
         self.uses_x87 = False     # then the function keeps the x87 stack in locals (x87_locals)
 
+    @staticmethod
+    def cc_text(cc):
+        return CC[cc]
+
     def is_call(self, ins, text):
         return ins.mnemonic == 'call' and (
             'REGS_STORE' in text or 'REGS_PUT(' in text)

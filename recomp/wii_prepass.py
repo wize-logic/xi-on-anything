@@ -30,6 +30,8 @@ def setup(prog, pe):
         return
     prog.flags_nf = wii_cuts.FLAGS
     prog.regs_mode = 'trim' if wii_cuts.REGS else ''
+    prog.regs_abi, prog.abi_cuts = wii_cuts.ABI, dict(wii_cuts.ABI_CUTS)
+    prog.keep_returns = set()
     prog.wii_sync = wii_cuts.FLAGS or wii_cuts.REGS
     prog.flags_calls = x86c.FLAGS_CALLS
     prog.flags_entry_live, prog.flags_keep_ret = set(), set()
@@ -47,6 +49,11 @@ def setup(prog, pe):
     prog.rdata_ranges, prog.rdata_relocs = (readonly_data(prog, pe)
                                             if prog.rdata else ([], set()))
     prog.rdata_folds = {}
+    if prog.regs_abi and prog.rdata_relocs:
+        prog.address_taken = {
+            struct.unpack_from('<I', prog.image, a - prog.base)[0]
+            for a in prog.rdata_relocs if a - prog.base + 4 <= len(prog.image)
+        } | prog.setjmp
     prog.ftol_sum = wii_cuts.FTOL
     prog.ftol_entry = prog.ftol_regs = None
     prog.wii_opaque = set()
@@ -105,7 +112,10 @@ def run(prog, patched, module, scan_all=None, args=None):
         # FFXiMain's table.c alone carries the words for the loader to
         # check, and the module has no _ftol of its own.
         prog.rdata, prog.rdata_ranges, prog.ftol_sum = False, [], False
-    prog.wii_opaque = set(prog.wraps) | set(patched)
+    # A wrap changes what its function's body changes, and the volatile
+    # registers (regs_across_calls.py, with regs_abi).
+    prog.wii_opaque = (set() if prog.regs_abi else set(prog.wraps)
+                       ) | set(patched)
     scans, cc_uses = {}, {}
     if prog.flags_nf or prog.x87_mode or prog.x87cmp or prog.ftol_sum:
         if scan_all:

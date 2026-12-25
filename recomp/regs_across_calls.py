@@ -33,8 +33,20 @@ esp unknown until `mov esp, ebp`, `lea esp, [ebp+d]` or `leave` sets it
 from ebp. Where paths meet, only what they agree on is kept. Only ebx, esi,
 edi and ebp count as saved by a push, because MSVC's `push ecx` reserves a
 local. A store at a known esp or ebp offset drops the slots it overlaps.
+
+The Wii's cuts (ctx.regs_abi, wii_cuts.py XI_RECOMP_ABI) also rely on the
+compiler's calling convention where nothing can be proven:
+  * An indirect call or jump takes eax, ecx, edx and esp and changes no
+    others. A callee that does read another register at entry is a helper
+    that only direct calls reach.
+  * A function the host may replace reads and changes what its body does. A
+    host hook changes no register the caller keeps, and reads only what its
+    function has in use, but for CALLER_HOOKS.
+The poison build (guest.h XI_WII_POISON) checks all of it as the game runs.
 """
 from capstone import x86_const as X
+
+import stack_walk
 
 REGS = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
 BIT = {r: 1 << i for i, r in enumerate(REGS)}
@@ -55,13 +67,41 @@ for r8, r in (('al', 'eax'), ('ah', 'eax'), ('cl', 'ecx'), ('ch', 'ecx'), ('dl',
               ('bl', 'ebx'), ('bh', 'ebx')):
     SUB[r8] = (r, 8)
 
+# What an indirect call takes and may change, by the calling convention.
+VOLATILE = BIT['eax'] | BIT['ecx'] | BIT['edx'] | ESP
+KEPT4 = ALL & ~VOLATILE
+
+# Hooks at a function's first instruction that read their caller's
+# registers (host/host64.c cull_test_hook).
+CALLER_HOOKS = ('cull_test', 'cull_test2')
+
 EXIT_MN = ('ret', 'retn', 'int3', 'hlt', 'ud2')
 
 
-def access(ins):
+def cleared(ins):
+    """The register an instruction sets with no use of its value, or None:
+    xor r, r and sub r, r (0), sbb r, r (the carry), or r, -1."""
+    ops = ins.operands
+    if len(ops) != 2 or ops[0].type != X.X86_OP_REG:
+        return None
+    reg = SUB.get(ins.reg_name(ops[0].reg), (None,))[0]
+    if reg is None or reg not in SAVED4 and ops[0].size != 4:
+        return None
+    if ins.mnemonic in ('xor', 'sub', 'sbb'):
+        same = ops[1].type == X.X86_OP_REG and ops[1].reg == ops[0].reg
+        return reg if same else None
+    if ins.mnemonic == 'or' and ops[1].type == X.X86_OP_IMM and \
+            ops[1].imm & 0xFFFFFFFF == 0xFFFFFFFF and ops[0].size == 4:
+        return reg
+    return None
+
+
+def access(ins, abi=False):
     """Returns (uses, must_writes, may_writes) for an ordinary instruction.
 
-    Each is a mask of the eight registers. ALL when unknown.
+    Each is a mask of the eight registers. ALL when unknown. abi: a register
+    set whatever it held is not used, and a write of bl counts as one of all
+    of ebx. Compiled code never reads what the caller left in the rest.
     """
     try:
         rd, wr = ins.regs_access()
@@ -78,13 +118,18 @@ def access(ins):
             may |= BIT[s[0]]
             if s[1] == 32:
                 kill |= BIT[s[0]]
+            elif abi and BIT[s[0]] & KEPT4:
+                kill |= BIT[s[0]]
             else:
                 uses |= BIT[s[0]]  # a partial write keeps the rest: the old value is used
+    if abi and cleared(ins):
+        uses &= ~BIT[cleared(ins)]
     return uses, kill, may
 
 
 class Fn:
-    __slots__ = ('entry', 'insns', 'by', 'succ', 'calls', 'tails', 'popn', 'own_may', 'opaque', 'xtail', 'lost')
+    __slots__ = ('entry', 'insns', 'by', 'succ', 'calls', 'tails', 'popn',
+                 'own_may', 'opaque', 'xtail', 'lost', 'falls')
 
 
 def describe(ctx, entry, translator):
@@ -101,6 +146,8 @@ def describe(ctx, entry, translator):
     # A conditional jump's targets in other functions, which the translation
     # emits as `f_x(g); return;`.
     f.xtail = {}
+    # {instruction: the function it runs on into}, only with regs_abi
+    f.falls = {}
     f.lost = False  # a jump to an address in no function
     f.opaque = entry in getattr(ctx, 'wraps', {})
     pops = set()
@@ -111,6 +158,9 @@ def describe(ctx, entry, translator):
         falls = not (mn in EXIT_MN or mn.startswith('ret') or mn == 'jmp')
         if falls and nxt in t.addrs:
             s.append(nxt)
+        elif falls and nxt in ctx.entries and getattr(ctx, 'regs_abi', False):
+            f.falls[ins.address] = nxt
+            f.tails.add(nxt)
         f.succ[ins.address] = s
         if mn == 'call' and ins.operands and ins.operands[0].type == X.X86_OP_IMM:
             tg = ins.operands[0].imm & 0xFFFFFFFF
@@ -172,6 +222,7 @@ def kind(ctx, f, ins):
 class Analysis:
     def __init__(self, ctx, translator):
         self.ctx = ctx
+        self.abi = getattr(ctx, 'regs_abi', False)
         self.fns = {}
         for e in ctx.functions:
             try:
@@ -181,14 +232,71 @@ class Analysis:
         self.W = {e: 0 for e in self.fns}
         self.U = {e: 0 for e in self.fns}
         self.save_push = {}
+        # Registers a function's callers read after it returns, with abi.
+        # eax always: any function may be called from the host. The kept
+        # registers always too: a function not proven to keep one may be
+        # called through a pointer, where the caller counts on it.
+        self.needed = {}
+        if self.abi:
+            taken = getattr(ctx, 'address_taken', None)
+            for e in self.fns:
+                wide = taken is None or e in taken
+                self.needed[e] = BIT['eax'] | KEPT4 | wide * BIT['edx']
+        self.asked = set()  # functions whose `needed` grew
+        # U with an indirect call reading only its operand: what is read for
+        # certain. An indirect call may take ecx or edx, but never what an
+        # earlier call left there, so `needed` comes from this one.
+        self.sure = {e: ALL if e in getattr(ctx, 'regs_patched', ()) else 0
+                     for e in self.fns}
+        self.walks = {}  # {entry: stack_walk.Walk}, with abi
+        # _chkstk, which moves its caller's stack
+        self.probes = {e for e, f in self.fns.items() if any(
+            (i.mnemonic, i.op_str) in (('mov', 'esp, ecx'),
+                                       ('xchg', 'eax, esp'))
+            for i in f.insns) and f.insns[-1].mnemonic.startswith('ret')}
+        if self.abi:
+            self.settle_pops()
         self.kinds = {e: {i.address: kind(ctx, f, i) for i in f.insns} for e, f in self.fns.items()}
-        self.acc = {e: {i.address: access(i) for i in f.insns} for e, f in self.fns.items()}
+        self.acc = {
+            e: {i.address: access(i, self.abi) for i in f.insns}
+            for e, f in self.fns.items()
+        }
         for e, f in self.fns.items():
             f.own_may = 0
             for a, k in self.kinds[e].items():
-                f.own_may |= self.acc[e][a][2] if k is None or k[0] in ('call', 'tail', 'ret') else ALL
+                f.own_may |= self.may_of(e, a, k)
+            if self.abi:
+                # Patched functions stay opaque: their variants may differ.
+                f.opaque = e in getattr(ctx, 'regs_patched', ())
             if f.opaque:
                 self.W[e] = self.U[e] = ALL
+
+    def settle_pops(self):
+        """Gives a function that leaves by a tail jump its target's `ret n`."""
+        again = True
+        while again:
+            again = False
+            for f in self.fns.values():
+                if f.popn is not None or f.lost or \
+                        any(i.mnemonic.startswith('ret') for i in f.insns):
+                    continue
+                pops = {self.fns[t].popn if t in self.fns else None
+                        for t in f.tails}
+                if len(pops) == 1 and None not in pops:
+                    f.popn = pops.pop()
+                    again = True
+
+    def may_of(self, e, at, k):
+        """The registers the instruction itself may write."""
+        if k is None or k[0] in ('call', 'tail', 'ret'):
+            return self.acc[e][at][2]
+        if self.abi and k[0] in ('icall', 'ijmp'):
+            return VOLATILE
+        if self.abi and k[0] == 'full' and at in self.ctx.hooks:
+            return VOLATILE | self.acc[e][at][2]
+        if self.abi and k[0] == 'stop':
+            return 0
+        return ALL
 
     def w_of(self, t):
         return self.W.get(t, ALL)
@@ -199,6 +307,11 @@ class Analysis:
     # ---------------------------------------------------------------- may-write, less the preserved
     def preserved(self, e):
         """Returns P: the registers f gives back unchanged on every exit."""
+        if self.abi:
+            w = self.walks[e] = stack_walk.walk(self, e, BIT)
+            self.save_push[e] = {a for a, r in w.pushes.items()
+                                 if BIT[r] & w.kept}
+            return w.kept
         f = self.fns[e]
         ks = self.kinds[e]
         # State per address: (sp, ebp_off, slots, entry_regs, saved). slots
@@ -354,9 +467,49 @@ class Analysis:
                              & ~ESP}
         return p
 
+    def final_walks(self):
+        """{entry: Walk} with what the cuts need beyond the walk: popn, and
+        ret_seen, whether the return address may be read by the function, by
+        one it jumps to, or by the host."""
+        for e, f in self.fns.items():
+            w = self.walks.get(e) or stack_walk.walk(self, e, BIT)
+            self.walks[e] = w
+            w.popn, w.sp = f.popn, {}
+            w.ret_seen |= f.opaque or f.lost or not w.level or \
+                e in self.probes or e in self.ctx.hooks or \
+                e in self.ctx.wraps or \
+                e in getattr(self.ctx, 'setjmp', ()) or any(
+                    k is not None and k[0] == 'ijmp'
+                    for k in self.kinds[e].values())
+            # A wrap's handler leaves esp as the function would.
+            w.level = w.level and not f.opaque and e not in self.probes
+        again = True
+        while again:
+            again = False
+            for e, f in self.fns.items():
+                w = self.walks[e]
+                for t in f.tails:
+                    o = self.walks.get(t)
+                    if not w.ret_seen and (o is None or o.ret_seen):
+                        w.ret_seen = again = True
+                    if w.level and (o is None or not o.level or
+                                    o.popn != w.popn):
+                        w.level, again = False, True
+        return self.walks
+
+    def under_hook(self, e, at):
+        """kind() of a hooked instruction without its hook."""
+        hooks, self.ctx.hooks = self.ctx.hooks, {}
+        try:
+            return kind(self.ctx, self.fns[e], self.fns[e].by[at])
+        finally:
+            self.ctx.hooks = hooks
+
     def may_write(self, e):
         f = self.fns[e]
         m = f.own_may
+        if self.abi and e in getattr(self.ctx, 'wraps', {}):
+            m |= VOLATILE
         for t in f.calls:
             m |= self.w_of(t)
         for t in f.tails:
@@ -365,11 +518,50 @@ class Analysis:
             m |= ALL
         for a, k in self.kinds[e].items():
             if k is not None and k[0] in ('icall', 'ijmp', 'full'):
-                m |= ALL
+                m |= self.may_of(e, a, k)
         return (m & ~self.preserved(e)) | ESP
 
+    def need(self, t, regs):
+        """A caller of t reads regs after it returns."""
+        regs &= self.w_of(t)
+        if regs & ~self.needed.get(t, ALL):
+            self.needed[t] |= regs
+            self.asked.add(t)
+
+    def reads(self, t, sure):
+        """u_of, or the sure reads."""
+        return self.sure.get(t, ALL) if sure else self.u_of(t)
+
+    def jump_past(self, f, t, sure):
+        """What is live where f jumps to the function t: what t reads, and
+        what f's callers read that t leaves as it was."""
+        past = self.needed[f.entry] & self.W[f.entry] & ~self.w_of(t)
+        return self.reads(t, sure) | past
+
+    def live_past(self, k, at, f, out, sure):
+        """What is live before a call, jump out or return, with abi."""
+        takes = ESP if sure else VOLATILE
+        if k[0] == 'call':
+            return self.reads(k[1], sure) | (out & ~self.w_of(k[1])) | ESP
+        if k[0] == 'icall':
+            return self.acc[f.entry][at][0] | (out & ~VOLATILE) | takes
+        if k[0] == 'ijmp':
+            return self.acc[f.entry][at][0] | takes
+        if k[0] == 'tail':
+            return self.jump_past(f, k[1], sure) | ESP
+        if k[0] == 'ret':
+            return ESP | (self.needed[f.entry] & self.W[f.entry])
+        if k[0] == 'full' and at in self.ctx.hooks and \
+                self.ctx.hooks[at] not in CALLER_HOOKS:
+            li = self.acc[f.entry][at][0] | out | VOLATILE
+            under = self.under_hook(f.entry, at)
+            if under is not None and under[0] in ('call', 'tail'):
+                li |= self.reads(under[1], sure)
+            return li
+        return 0 if k[0] == 'stop' else ALL
+
     # ---------------------------------------------------------------- uses at the entry
-    def uses(self, e):
+    def uses(self, e, sure=False):
         f = self.fns[e]
         ks = self.kinds[e]
         saves = self.save_push.get(e, set())
@@ -385,6 +577,8 @@ class Analysis:
                 out = 0
                 for n in f.succ[a]:
                     out |= live[n]
+                if a in f.falls:
+                    out |= self.jump_past(f, f.falls[a], sure)
                 if k is None:
                     u, kill, _ = self.acc[e][a]
                     if a in saves:
@@ -393,9 +587,14 @@ class Analysis:
                         # the caller keeps its own.
                         u &= ~BIT[f.by[a].reg_name(f.by[a].operands[0].reg)]
                     li = u | (out & ~kill)
-                    if a in f.xtail:
+                    if a in f.xtail and self.abi:
+                        for t in f.xtail[a]:
+                            li |= self.jump_past(f, t, sure)
+                    elif a in f.xtail:
                         # A conditional tail jump stores everything.
                         li = ALL
+                elif self.abi:
+                    li = self.live_past(k, a, f, out, sure)
                 elif k[0] == 'call':
                     li = self.u_of(k[1]) | self.w_of(k[1]) | out | ESP
                 elif k[0] in ('icall', 'ijmp', 'full', 'tail'):
@@ -407,6 +606,19 @@ class Analysis:
                 if li != live[a]:
                     live[a] = li
                     changed = True
+        if self.abi and sure:
+            for a, k in ks.items():
+                under = (self.under_hook(e, a) if k is not None and
+                         k[0] == 'full' else k)
+                if under is not None and under[0] == 'call':
+                    out = 0
+                    for n in f.succ[a]:
+                        out |= live[n]
+                    if a in f.falls:
+                        out |= self.jump_past(f, f.falls[a], sure)
+                    self.need(under[1], out)
+            for t in f.tails:
+                self.need(t, self.needed[e])
         return live.get(f.entry, ALL) | ESP
 
     # ---------------------------------------------------------------- the fixpoint
@@ -422,10 +634,26 @@ class Analysis:
             e = work.pop()
             n += 1
             if self.fns[e].opaque:
+                # Its patched variants are not looked at: they may read all.
+                for t in self.fns[e].calls | self.fns[e].tails if self.abi \
+                        else ():
+                    self.need(t, ALL)
+                work |= self.asked
+                self.asked = set()
                 continue
             w, u = self.may_write(e), self.uses(e)
             w |= self.W[e]
-            u |= w | self.U[e]
+            if self.abi:
+                sure = self.uses(e, True) | self.sure[e]
+                if sure != self.sure[e]:
+                    self.sure[e] = sure
+                    work |= callers[e]
+                u |= sure
+                work |= self.asked
+                self.asked = set()
+            else:
+                u |= w
+            u |= self.U[e]
             if w != self.W[e] or u != self.U[e]:  # the joins, so a pass giving less can't loop forever
                 self.W[e], self.U[e] = w, u
                 work |= callers[e]
@@ -479,8 +707,10 @@ def analyze(ctx, translator):
     """Sets ctx.regs_w, ctx.regs_u and ctx.regs_d, each {entry: mask}."""
     a = Analysis(ctx, translator)
     a.run()
-    ctx.regs_w, ctx.regs_u = a.W, a.U
+    ctx.regs_w, ctx.regs_u, ctx.regs_n = a.W, a.U, a.needed
     ctx.regs_d = a.D = a.dirtied()
+    if a.abi:
+        ctx.regs_walks = a.final_walks()
     return a
 
 

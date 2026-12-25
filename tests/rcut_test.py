@@ -138,6 +138,13 @@ class Stub:
         self.rdata_ranges = [(MEMK, MEMK + len(KBLOB))] if cut else []
         self.rdata_relocs, self.rdata_folds = set(), {}
         self.wii_opaque = set()
+        # wii_abi.py's other cuts leave registers and stack bytes these
+        # tests compare. tools/wii_xlat_diff.py covers them.
+        self.regs_abi = False
+        self.abi_cuts = {'cond': wii, 'x87top': wii}
+
+    def relocs_in(self, at, n):
+        return sorted(r for r in self.relocs if at <= r < at + n)
 
     def read(self, a, n):
         if MEMK <= a < MEMK + len(KBLOB):

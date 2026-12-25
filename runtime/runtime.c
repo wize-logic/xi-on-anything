@@ -209,6 +209,52 @@ static inline __m128 ssef_mat_row(const unsigned char *gb, uint32_t row_addr,
 
 #if defined(FFXI_WII)
 /*
+ * The product when the guest keeps 53 bits. Two floats multiply to 48 bits
+ * at most, so a fused add rounds once, where the game does. The words are
+ * swapped first and read as floats later, as a load that follows its own
+ * store waits for it.
+ */
+static void wii_guest_product53(unsigned char *gb, uint32_t out, uint32_t l,
+				uint32_t r, int kind)
+{
+	union {
+		uint32_t u[16];
+		float f[16];
+	} a, b, m;
+
+	for (uint32_t i = 0; i < 16; i += 4) {
+		a.u[i] = rd32_b(gb, l + 4u * i);
+		a.u[i + 1] = rd32_b(gb, l + 4u * i + 4u);
+		a.u[i + 2] = rd32_b(gb, l + 4u * i + 8u);
+		a.u[i + 3] = rd32_b(gb, l + 4u * i + 12u);
+		b.u[i] = rd32_b(gb, r + 4u * i);
+		b.u[i + 1] = rd32_b(gb, r + 4u * i + 4u);
+		b.u[i + 2] = rd32_b(gb, r + 4u * i + 8u);
+		b.u[i + 3] = rd32_b(gb, r + 4u * i + 12u);
+	}
+	for (uint32_t i = 0; i < 4; ++i) {
+		const uint8_t *o = mat_order[kind][i];
+		const float *al = a.f + 4u * i;
+		const float *b0 = b.f + 4u * o[0], *b1 = b.f + 4u * o[1],
+			    *b2 = b.f + 4u * o[2], *b3 = b.f + 4u * o[3];
+		const double a0 = al[o[0]], a1 = al[o[1]], a2 = al[o[2]],
+			     a3 = al[o[3]];
+
+		for (uint32_t j = 0; j < 4; ++j) {
+			double s = a0 * b0[j];
+
+			if (kind == RT_MAT_STDCALL)
+				s += 0.0;
+			s = __builtin_fma(a1, b1[j], s);
+			s = __builtin_fma(a2, b2[j], s);
+			m.f[4u * i + j] = (float)__builtin_fma(a3, b3[j], s);
+		}
+	}
+	for (uint32_t i = 0; i < 16; ++i)
+		wr32_b(gb, out + 4u * i, m.u[i]);
+}
+
+/*
  * Read each guest float once. The game adds a row's products in a
  * different order for each entry point. Keep the accumulator in double
  * and honour the guest's precision control at each step.
@@ -218,6 +264,10 @@ static void wii_guest_product(unsigned char *gb, unsigned int cw, uint32_t out,
 {
 	float right[16], m[16];
 
+	if ((cw >> 8) & 3u) {
+		wii_guest_product53(gb, out, l, r, kind);
+		return;
+	}
 	for (uint32_t i = 0; i < 16; ++i)
 		right[i] = rdf32_b(gb, r + 4u * i);
 	for (uint32_t i = 0; i < 4; ++i) {
@@ -380,9 +430,28 @@ void rt_mat_mul(unsigned char *gb, unsigned cw, uint32_t out, uint32_t l,
 static volatile uint32_t g_lookup_gen =
 	1; /* rt_lookup_any's cache: bumped when code is placed */
 
+#ifdef FFXI_WII
+/*
+ * Where each indirect call goes, for every thread: translated code runs only
+ * under the guest lock, so no other thread is in here. rt_lookup_any is also
+ * called without the lock, so it keeps its caches a thread. A free entry has
+ * a target that never comes to it (lookup_cache_clear, as the image is set).
+ */
+#define CALL_ENTS 4096u /* a power of two */
+#define CALL_ENT(t) (((t) >> 4 ^ (t) >> 15) & (CALL_ENTS - 1u))
+static struct {
+	uint32_t target;
+	GuestFn fn;
+} g_calls[CALL_ENTS] __attribute__((aligned(32)));
+#endif
+
 static void lookup_cache_clear(void)
 {
 	g_lookup_gen++;
+#ifdef FFXI_WII
+	memset(g_calls, 0, sizeof(g_calls));
+	g_calls[0].target = 1u;
+#endif
 }
 #else
 #if defined(_MSC_VER)
@@ -483,7 +552,12 @@ static GuestFn lookup_uncached(uint32_t target)
 #endif
 
 #if !defined(RT_GUEST_WINDOW) || defined(FFXI_WII)
+#ifdef FFXI_WII
+/* Few calls get here: rt_call_indirect has its own table. */
+#define LOOKUP_CACHE 512u
+#else
 #define LOOKUP_CACHE 4096u /* entries; a power of two */
+#endif
 typedef struct {
 	uint32_t target, gen;
 	GuestFn fn;
@@ -764,7 +838,24 @@ void rt_call_indirect(Guest *g, uint32_t target)
 	rt_call_indirect_slow(g, target);
 }
 #else
+#ifdef FFXI_WII
+static void call_indirect_miss(Guest *g, uint32_t target);
+
 void rt_call_indirect(Guest *g, uint32_t target)
+{
+	const unsigned int i = CALL_ENT(target);
+
+	if (RT_LIKELY(g_calls[i].target == target))
+		g_calls[i].fn(g);
+	else
+		call_indirect_miss(g, target);
+}
+
+static __attribute__((noinline)) void call_indirect_miss(Guest *g,
+							 uint32_t target)
+#else
+void rt_call_indirect(Guest *g, uint32_t target)
+#endif
 {
 #if defined(RT_WATERMARK)
 	watermark_probe(g, target);
@@ -778,6 +869,10 @@ void rt_call_indirect(Guest *g, uint32_t target)
 		return;
 	GuestFn fn = rt_lookup_any(target);
 	if (fn) {
+#ifdef FFXI_WII
+		g_calls[CALL_ENT(target)].target = target;
+		g_calls[CALL_ENT(target)].fn = fn;
+#endif
 		fn(g);
 		return;
 	}
@@ -818,6 +913,21 @@ void rt_set_yield(void (*yield)(void))
 {
 	g_yield = yield;
 }
+
+#if defined(XI_WII_TRANSLATION)
+void rt_poison_off(Guest *g, uint32_t at, unsigned int reg, uint32_t got)
+{
+	static uint32_t seen[256];
+	const uint32_t key = at << 3 | reg;
+	uint32_t *s = &seen[(at * 2654435761u >> 24) ^ reg];
+
+	if (*s == key)
+		return;
+	*s = key;
+	rt_log("[poison] the call at %08x: register %u came back %08x (esp %08x)\n",
+	       at, reg, got, g->esp);
+}
+#endif
 
 void rt_safepoint(void)
 {

@@ -328,7 +328,9 @@ def recomp(out, extra):
             f.write(text)
     run([sys.executable, 'recomp/recomp.py', '--meta', META, '--image', IMAGE, '--retail', RETAIL, '--out', out]
         + (['--hooks', hooks] if hooks else []) + (['--wraps', wraps] if wraps else [])
-        + (['--patches', patches] if BUILD['patches'] else []) + extra)
+        + (['--patches', patches] if BUILD['patches'] else [])
+        + (['--keep-returns', ','.join(section('stack_returns').values())]
+           if section('stack_returns') else []) + extra)
 
 
 def difftest(env):
