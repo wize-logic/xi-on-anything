@@ -66,6 +66,14 @@ char *gfx_gl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
 		      const uint32_t *vs_tokens, const uint32_t *ps_tokens);
 
 /*
+ * The same as GLSL ES 3.10 (gfx_gl.c built with GFX_GLES). Vertices are
+ * attributes, not texture buffers: a register's location is the number of
+ * used registers below it.
+ */
+char *gfx_gles_generate(const GfxVsKey *vk, const GfxFsKey *fk,
+			const uint32_t *vs_tokens, const uint32_t *ps_tokens);
+
+/*
  * The same for deko3d (gfx_deko3d.c, compiled by uam). Differences from OpenGL:
  * the interface block is at location 0, since uam compiles each stage alone and
  * cannot match blocks by name. Clip space stays as D3D's (y up, z 0..1,

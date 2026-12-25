@@ -38,6 +38,10 @@
  * go out as debug strings (svcOutputDebugString), because stdio from a thread
  * other than the main one corrupted the main thread's.
  *
+ * OpenGL ES 3.1 (GFX_GLES, for the Mali GPUs of tools/build_anbernic.py): the
+ * same code, with gfx_gl_es.h for what ES lacks. Vertices are attributes there,
+ * not texture buffers.
+ *
  * Not done yet: scene effects (gfx_scene_done), the scene renderer, water, sun
  * shadows, a program cache file.
  */
@@ -64,6 +68,7 @@
 #include "../plat.h" /* (FFXI_GL_PROGRAM_LOG: program_log_put) */
 #include "gfx_fx.h"
 #include "gfx_gl_api.h"
+#include "gfx_panel.h"
 #include "gfx_msl.h"
 #if defined(__SWITCH__)
 #include "nx_bridge.h"
@@ -87,14 +92,28 @@ enum {
 	F_D16 = 80,
 };
 
+#if defined(GFX_GLES)
+#define RING_SEG (4u << 20) /* these devices have 1 GB of memory */
+#else
 #define RING_SEG \
 	(8u << 20) /* a segment of the ring: a draw's data fits in one */
+#endif
 #define RING_NSEG 4
 #define U_SIZE ((uint32_t)sizeof(GfxU))
 #define UNIT0 \
 	8 /* the stages' texture units are 8-15 (the generated bindings); 0 is for uploads */
 
 static GlApi gl;
+
+#if defined(GFX_GLES)
+#define GL_WANTED "OpenGL ES 3.1"
+#define GL_KIND " ES"
+#define NO_S3TC ", no S3TC (DXT textures are unpacked)"
+#else
+#define GL_WANTED "OpenGL 4.3 core"
+#define GL_KIND ""
+#define NO_S3TC ", no S3TC (DXT textures are not drawn)"
+#endif
 
 #if defined(__SWITCH__)
 #define LOG(...)                                                           \
@@ -782,10 +801,17 @@ static void *gl_proc(const char *name)
 
 static void ctx_attributes(int debug)
 {
+#if defined(GFX_GLES)
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+			    SDL_GL_CONTEXT_PROFILE_ES);
+#else
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
 			    SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS,
 			    debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0);
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
@@ -816,7 +842,7 @@ static int ctx_up(void *win, int debug)
 	ctx_attributes(debug);
 	g_ctx = SDL_GL_CreateContext(w);
 	if (!g_ctx) {
-		LOG("[recomp] gfx: no OpenGL 4.3 core context: %s\n",
+		LOG("[recomp] gfx: no " GL_WANTED " context: %s\n",
 		    SDL_GetError());
 		return 0;
 	}
@@ -1014,6 +1040,14 @@ static void st_ebo(GLuint b)
 							   g_rp.ebos++;
 }
 
+/* OpenGL ES has no wireframe or point fill: it always fills. */
+static void st_poly_mode(GLenum pm)
+{
+	if (S.poly_mode != pm && gl.PolygonMode)
+		gl.PolygonMode(GL_FRONT_AND_BACK, pm), g_rp.fixed++;
+	S.poly_mode = pm;
+}
+
 static void st_program(GLuint p)
 {
 	if (S.program != p)
@@ -1023,8 +1057,14 @@ static void st_program(GLuint p)
 /*
  * A buffer is being deleted. GL unbinds it everywhere, so the cache forgets it.
  */
+#if defined(GFX_GLES)
+static void es_forget_buffer(GLuint b);
+#endif
 static void st_forget_buffer(GLuint b)
 {
+#if defined(GFX_GLES)
+	es_forget_buffer(b);
+#endif
 	if (S.ubo.buf == b)
 		memset(&S.ubo, 0xFF, sizeof S.ubo);
 	if (S.ebo == b)
@@ -1040,7 +1080,7 @@ static void st_forget_texture(GLuint t)
 
 /* --- device limits and extensions --- */
 static GLint g_ubo_align = 256;
-static int g_has_s3tc, g_has_mirror_once, g_clip01;
+static int g_has_s3tc, g_has_mirror_once, g_has_border = 1, g_clip01;
 static float g_max_aniso;
 
 static int has_ext(const char *name)
@@ -1095,6 +1135,10 @@ struct GfxTex {
 	int type, use, has_stencil, dropped;
 	uint32_t fmt, w, h, levels, layers, block, bpp, id;
 	AsyncRead *rd;
+#if defined(GFX_GLES)
+	uint8_t swapped; /* stored as BGRA and swapped when sampled */
+	uint8_t unpack; /* DXT kept as RGBA8: the driver has no S3TC */
+#endif
 };
 
 static uint32_t g_tex_ids;
@@ -1107,6 +1151,10 @@ static uint32_t level_dim(uint32_t d, uint32_t level)
 	d >>= level;
 	return d ? d : 1;
 }
+
+#if defined(GFX_GLES)
+static GLenum es_tex_format(GfxTex *t, const GLint **sw);
+#endif
 
 /*
  * GL format for a D3DFORMAT: internal format, how texels are given, and the
@@ -1128,6 +1176,14 @@ static GLenum tex_format(GfxTex *t, const GLint **sw)
 		t->has_stencil = 1;
 		return GL_DEPTH24_STENCIL8;
 	}
+#if defined(GFX_GLES)
+	t->swapped = t->use == GFX_USE_SAMPLE &&
+		     (t->fmt == F_A8R8G8B8 || t->fmt == F_X8R8G8B8);
+	GLenum es = es_tex_format(t, sw);
+
+	if (es)
+		return es;
+#endif
 	switch (t->fmt) {
 	case F_A8R8G8B8:
 		return GL_RGBA8;
@@ -1176,7 +1232,11 @@ static GLenum tex_format(GfxTex *t, const GLint **sw)
 	if (bc) {
 		if (g_has_s3tc)
 			return t->ufmt = 0, bc;
+#if defined(GFX_GLES)
+		t->unpack = 1;
+#else
 		t->block = 0, t->dropped = 1; /* no S3TC: left as made */
+#endif
 	}
 	return GL_RGBA8;
 }
@@ -1266,8 +1326,15 @@ static GLuint fbo_for(GfxTex *c, uint32_t face, uint32_t level, GfxTex *d)
 	st_draw_fbo(lru->fbo);
 	if (c)
 		fbo_attach(GL_COLOR_ATTACHMENT0, c, face, level);
-	else
+	else {
+#if defined(GFX_GLES)
+		static const GLenum none = GL_NONE;
+
+		gl.DrawBuffers(1, &none);
+#else
 		gl.DrawBuffer(GL_NONE);
+#endif
+	}
 	if (d)
 		fbo_attach(d->has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT :
 					    GL_DEPTH_ATTACHMENT,
@@ -1373,6 +1440,11 @@ void gfx_set_targets(GfxTex *color, uint32_t face, uint32_t level,
 }
 
 static void async_free(GfxTex *t);
+static uint32_t read_rows(const GfxTex *t, uint32_t level, uint32_t *row);
+
+#if defined(GFX_GLES)
+#include "gfx_gl_es.h"
+#endif
 
 void gfx_tex_destroy(GfxTex *t)
 {
@@ -1405,6 +1477,13 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 		w = lw - x;
 	if (y + h > lh)
 		h = lh - y;
+#if defined(GFX_GLES)
+	if (es_upload(t, target, level, x, y, w, h, (const uint8_t *)src,
+		      pitch)) {
+		g_prof.bytes += (uint64_t)w * h * 4;
+		return;
+	}
+#endif
 	if (t->block) {
 		uint32_t rows = (h + 3) / 4, row = (w + 3) / 4 * t->block;
 		const uint8_t *s = (const uint8_t *)src;
@@ -1680,7 +1759,7 @@ static GLint address(uint32_t a)
 	case 3:
 		return GL_CLAMP_TO_EDGE;
 	case 4:
-		return GL_CLAMP_TO_BORDER;
+		return g_has_border ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE;
 	case 5:
 		return g_has_mirror_once ? GL_MIRROR_CLAMP_TO_EDGE :
 					   GL_MIRRORED_REPEAT;
@@ -1726,9 +1805,27 @@ static GLuint sampler(const GfxSampler *k)
 	uint32_t c = k->border;
 	float bc[4] = { ((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f,
 			(c & 255) / 255.0f, (c >> 24) / 255.0f };
-	gl.SamplerParameterfv(s, GL_TEXTURE_BORDER_COLOR, bc);
+	if (g_has_border)
+		gl.SamplerParameterfv(s, GL_TEXTURE_BORDER_COLOR, bc);
 	map_put(&g_samplers, k, (void *)(uintptr_t)s);
 	return s;
+}
+
+/* A texture's red and blue swap applies to the border color as well. */
+static GLuint sampler_for(const GfxSampler *k, const GfxTex *t)
+{
+#if defined(GFX_GLES)
+	if (t->swapped && k->border) {
+		GfxSampler b = *k;
+
+		b.border = (k->border & 0xFF00FF00u) |
+			   (k->border & 0xFFu) << 16 |
+			   (k->border >> 16 & 0xFFu);
+		return sampler(&b);
+	}
+#endif
+	(void)t;
+	return sampler(k);
 }
 
 /* --- programs, one per key pair --- */
@@ -1741,10 +1838,20 @@ static Map g_progs = { .ksize = sizeof(LibKey) };
 #define PROG_FAILED ((void *)1)
 static int g_fail_said;
 
+#if defined(GFX_GLES)
+static const char GLSL_HEAD[] =
+	"#version 310 es\n#extension GL_EXT_shader_io_blocks : enable\n"
+	"#extension GL_OES_shader_io_blocks : enable\n"
+	"#define GFX_ES\nprecision highp float;\nprecision highp int;\n"
+	"precision highp sampler2D;\nprecision highp samplerCube;\n";
+#else
+static const char GLSL_HEAD[] = "#version 430 core\n";
+#endif
+
 static GLuint compile(GLenum stage, const char *text)
 {
 	const char *src[3] = {
-		"#version 430 core\n",
+		GLSL_HEAD,
 		stage == GL_VERTEX_SHADER ?
 			(g_clip01 ? "#define GFX_VS\n#define GFX_GL_CLIP01\n" :
 				    "#define GFX_VS\n") :
@@ -1859,7 +1966,11 @@ static GLuint program_for(const LibKey *k, const uint32_t *vs, uint32_t nvs,
 		return got;
 	}
 	program_log_put(k, vs, nvs, ps, nps);
+#if defined(GFX_GLES)
+	char *src = gfx_gles_generate(&k->vs, &k->fs, vs, ps);
+#else
 	char *src = gfx_gl_generate(&k->vs, &k->fs, vs, ps);
+#endif
 	GLuint p = src ? program_from(src) : 0;
 	free(src);
 	g_prof.programs++;
@@ -2076,9 +2187,8 @@ static void set_raster(const GfxDraw *d)
 			gl.CullFace(f), S.cull_face = f, g_rp.fixed++;
 	}
 	GLenum pm = d->fill == 1 ? GL_POINT : d->fill == 2 ? GL_LINE : GL_FILL;
-	if (S.poly_mode != pm)
-		gl.PolygonMode(GL_FRONT_AND_BACK, pm), S.poly_mode = pm,
-						       g_rp.fixed++;
+
+	st_poly_mode(pm);
 	uint32_t w, h;
 	color_size(&w, &h);
 	const int32_t *sc = d->scissor;
@@ -2161,6 +2271,19 @@ static GLenum gl_prim(uint32_t prim)
 	}
 }
 
+/* n indices from byte at of the bound buffer, each less skip (es_streams). */
+static void draw_indexed(GLenum mode, uint32_t n, uint32_t size, uint32_t at,
+			 GLint skip)
+{
+	GLenum type = size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+	const void *from = (const void *)(uintptr_t)at;
+
+	if (skip)
+		gl.DrawElementsBaseVertex(mode, (GLsizei)n, type, from, -skip);
+	else
+		gl.DrawElements(mode, (GLsizei)n, type, from);
+}
+
 void gfx_draw(const GfxDraw *d)
 {
 	if (!g_up || !d->count)
@@ -2215,6 +2338,19 @@ void gfx_draw(const GfxDraw *d)
 	if (d->fs.prog)
 		un = sizeof(GfxU);
 	memcpy(&u, &d->u, un);
+#if defined(GFX_GLES)
+	GLuint sbuf[GFX_NSTREAMS] = { 0 };
+	uint32_t sat[GFX_NSTREAMS] = { 0 };
+
+	for (int s = 0; s < GFX_NSTREAMS; ++s) {
+		if (d->buf[s])
+			sbuf[s] = d->buf[s]->name, sat[s] = d->buf_off[s];
+		else if (d->data[s] && d->size[s])
+			sbuf[s] = g_ring,
+			sat[s] = ring_put(d->data[s], d->size[s], 16);
+	}
+	GLint skip = es_streams(d, sbuf, sat, g_dummy_buf);
+#else
 	for (int s = 0; s < GFX_NSTREAMS; ++s) {
 		GLuint tex = g_dummy_tbo;
 		uint32_t at = 0;
@@ -2229,6 +2365,8 @@ void gfx_draw(const GfxDraw *d)
 				if (d->vs.el[r].used && d->vs.el[r].stream == s)
 					u.offset[r] += (int32_t)at;
 	}
+	const GLint skip = 0;
+#endif
 	uint64_t tb = rp_now();
 	/*
 	 * Uniforms: only the part the functions read. The rest of the block is
@@ -2260,7 +2398,7 @@ void gfx_draw(const GfxDraw *d)
 		    (want == 2) != (t->type == GFX_TEX_CUBE) || t == g_rt)
 			t = want == 2 ? g_dummycube : g_dummy2d;
 		st_texture(UNIT0 + i, t->target, t->name);
-		st_sampler(UNIT0 + i, sampler(&d->samp[i]));
+		st_sampler(UNIT0 + i, sampler_for(&d->samp[i], t));
 	}
 	uint64_t tt = rp_now();
 	st_program(p);
@@ -2273,19 +2411,13 @@ void gfx_draw(const GfxDraw *d)
 	uint64_t tc = rp_now();
 	if (d->ibuf) {
 		st_ebo(d->ibuf->name);
-		gl.DrawElements(mode, (GLsizei)n,
-				d->index_size == 2 ? GL_UNSIGNED_SHORT :
-						     GL_UNSIGNED_INT,
-				(const void *)(uintptr_t)d->ibuf_off);
+		draw_indexed(mode, n, d->index_size, d->ibuf_off, skip);
 	} else if (d->indices) {
 		uint32_t at = ring_put(d->indices, n * d->index_size, 4);
 		st_ebo(g_ring);
-		gl.DrawElements(mode, (GLsizei)n,
-				d->index_size == 2 ? GL_UNSIGNED_SHORT :
-						     GL_UNSIGNED_INT,
-				(const void *)(uintptr_t)at);
+		draw_indexed(mode, n, d->index_size, at, skip);
 	} else
-		gl.DrawArrays(mode, (GLint)d->vertex_start, (GLsizei)n);
+		gl.DrawArrays(mode, (GLint)d->vertex_start - skip, (GLsizei)n);
 	g_prof.draws++;
 	uint64_t t1 = gfx_now_ns();
 	g_prof.render_ns += t1 - t0;
@@ -2368,10 +2500,14 @@ void gfx_copy(GfxTex *src, uint32_t sface, uint32_t slevel, uint32_t sx,
 	    src->dropped || dst->dropped || slevel >= src->levels ||
 	    dlevel >= dst->levels)
 		return;
+#if defined(GFX_GLES)
+	es_copy(src, sface, slevel, sx, sy, w, h, dst, dface, dlevel, dx, dy);
+#else
 	gl.CopyImageSubData(src->name, src->target, (GLint)slevel, (GLint)sx,
 			    (GLint)sy, (GLint)sface, dst->name, dst->target,
 			    (GLint)dlevel, (GLint)dx, (GLint)dy, (GLint)dface,
 			    (GLsizei)w, (GLsizei)h, 1);
+#endif
 }
 
 /* A level's texels, tightly packed, into the bound pack buffer or out. */
@@ -2385,6 +2521,9 @@ static uint32_t read_rows(const GfxTex *t, uint32_t level, uint32_t *row)
 static void read_level(GfxTex *t, uint32_t face, uint32_t level, void *out)
 {
 	gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+#if defined(GFX_GLES)
+	es_read_level(t, face, level, out);
+#else
 	if (t->use ==
 	    GFX_USE_RT) /* a target: read through a framebuffer, the drivers' fast path */
 	{
@@ -2401,6 +2540,42 @@ static void read_level(GfxTex *t, uint32_t face, uint32_t level, void *out)
 	else
 		gl.GetTexImage(face_target(t, face), (GLint)level, t->ufmt,
 			       t->utype, out);
+#endif
+}
+
+/*
+ * A read into the bound pack buffer: its size, the read itself, and the
+ * finished copy as D3D's tight rows. ES reads everything as RGBA8.
+ */
+static uint32_t pack_size(const GfxTex *t, uint32_t level, uint32_t size)
+{
+#if defined(GFX_GLES)
+	return level_dim(t->w, level) * level_dim(t->h, level) * 4;
+#else
+	(void)t, (void)level;
+	return size;
+#endif
+}
+
+static void pack_read(GfxTex *t, uint32_t face, uint32_t level)
+{
+#if defined(GFX_GLES)
+	es_read_raw(t, face, level, NULL);
+#else
+	read_level(t, face, level, NULL);
+#endif
+}
+
+static void pack_take(const GfxTex *t, uint32_t level, void *out,
+		      const void *src, uint32_t size)
+{
+#if defined(GFX_GLES)
+	(void)size;
+	es_from_raw(t, level, out, src);
+#else
+	(void)t, (void)level;
+	memcpy(out, src, size);
+#endif
 }
 
 /* tight rows into D3D's pitch */
@@ -2589,6 +2764,10 @@ void gfx_tex_read_async(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 	if (!g_up || !t || t->use == GFX_USE_DEPTH || t->dropped ||
 	    level >= t->levels || face >= t->layers)
 		return;
+#if defined(GFX_GLES)
+	if (!es_readable(t))
+		return;
+#endif
 	uint32_t row, rows = read_rows(t, level, &row), size = row * rows;
 	AsyncRead *r = t->rd;
 	if (r && (r->face != face || r->level != level))
@@ -2614,8 +2793,8 @@ void gfx_tex_read_async(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 		map_on = gl.BufferStorage && !(e && e[0] == '0');
 	}
 	int tf = tf_readable(t, face);
-	uint32_t bytes = tf ? size * 2 :
-			      size; /* a GPU read's texels, each with its tag */
+	/* a GPU read's texels each have a tag */
+	uint32_t bytes = tf ? size * 2 : pack_size(t, level, size);
 	gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 	for (int i = 0; i < 3; ++i) {
 		AsyncSlot *s = &r->slot[i];
@@ -2649,7 +2828,7 @@ void gfx_tex_read_async(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 							  GL_MAP_READ_BIT);
 			if (m &&
 			    (tf ? tf_take(r->last, m, size, tf_tag(s->serial)) :
-				  (memcpy(r->last, m, size), 1)))
+				  (pack_take(t, level, r->last, m, size), 1)))
 				r->have_serial = s->serial;
 			gl.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
 			gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -2692,7 +2871,7 @@ void gfx_tex_read_async(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 			tf_read(t, level, s->pbo, size, tf_tag(s->serial)),
 				g_tf_reads++;
 		else
-			read_level(t, face, level, NULL), g_pack_reads++;
+			pack_read(t, face, level), g_pack_reads++;
 		gl_check("async: the copy queued");
 		gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 		if (tf && s->map)
@@ -2846,9 +3025,7 @@ static void crt_present(GfxTex *b, int x, int y, int w, int h)
 	st_cap(GL_POLYGON_OFFSET_FILL, &S.poly_offset, 0);
 	st_scissor(0, 0, 0, 0, 0);
 	st_cmask(15);
-	if (S.poly_mode != GL_FILL)
-		gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL),
-			S.poly_mode = GL_FILL;
+	st_poly_mode(GL_FILL);
 	GLint v[4] = { x, y, w, h };
 	if (memcmp(v, S.vp, sizeof v))
 		gl.Viewport(v[0], v[1], v[2], v[3]), memcpy(S.vp, v, sizeof v),
@@ -2876,6 +3053,69 @@ void gfx_set_touch_shapes(const GfxTouchShape *shapes, int n)
 {
 	(void)shapes, (void)n;
 }
+
+#if defined(GFX_GLES)
+/* --- a second window (gfx_panel.h) --- */
+static struct {
+	SDL_SpinLock lock;
+	SDL_Window *window;
+	uint32_t *px; /* the picture to show next, NULL none */
+	int w, h;
+	GfxTex *tex; /* the render thread's */
+} g_panel;
+
+void gfx_panel_show(void *sdl_window, const uint32_t *px, int w, int h)
+{
+	const size_t size = (size_t)w * h * 4;
+	uint32_t *copy = (uint32_t *)malloc(size), *old;
+
+	if (!copy)
+		return;
+	memcpy(copy, px, size);
+	SDL_LockSpinlock(&g_panel.lock);
+	old = g_panel.px;
+	g_panel.px = copy;
+	g_panel.window = (SDL_Window *)sdl_window;
+	g_panel.w = w;
+	g_panel.h = h;
+	SDL_UnlockSpinlock(&g_panel.lock);
+	free(old);
+}
+
+static void panel_present(void)
+{
+	SDL_LockSpinlock(&g_panel.lock);
+	uint32_t *px = g_panel.px;
+	SDL_Window *win = g_panel.window;
+	const int w = g_panel.w, h = g_panel.h;
+
+	g_panel.px = NULL;
+	SDL_UnlockSpinlock(&g_panel.lock);
+	if (!px)
+		return;
+	if (!g_panel.tex)
+		g_panel.tex = gfx_tex_create(GFX_TEX_2D, F_A8R8G8B8,
+					     (uint32_t)w, (uint32_t)h, 1,
+					     GFX_USE_RT);
+	if (g_panel.tex && SDL_GL_MakeCurrent(win, g_ctx)) {
+		int dw = 0, dh = 0;
+
+		SDL_GetWindowSizeInPixels(win, &dw, &dh);
+		st_texture(0, GL_TEXTURE_2D, g_panel.tex->name);
+		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA,
+				 GL_UNSIGNED_BYTE, px);
+		st_read_fbo(fbo_for(g_panel.tex, 0, 0, NULL));
+		st_draw_fbo(0);
+		st_scissor(0, 0, 0, 0, 0);
+		st_cmask(15);
+		gl.BlitFramebuffer(0, 0, w, h, 0, dh, dw, 0,
+				   GL_COLOR_BUFFER_BIT, GL_LINEAR);
+		SDL_GL_SwapWindow(win);
+	}
+	SDL_GL_MakeCurrent(g_win, g_ctx);
+	free(px);
+}
+#endif
 
 void gfx_present(GfxTex *backbuffer)
 {
@@ -2946,6 +3186,9 @@ void gfx_present(GfxTex *backbuffer)
 			g_rp.blit_ns += ts - t0;
 		gt_mark(3);
 		ctx_swap(dw, dh);
+#if defined(GFX_GLES)
+		panel_present();
+#endif
 		rp_add(&g_rp.swap_ns, ts);
 	}
 	gt_present();
@@ -2976,12 +3219,22 @@ void gfx_resize(uint32_t w, uint32_t h)
 } /* window size is queried at each present */
 
 /* --- device --- */
+static int gl_may_lack(const char *name)
+{
+#if defined(GFX_GLES)
+	return es_lacks(name);
+#else
+	(void)name;
+	return 0;
+#endif
+}
+
 static int gl_load(void)
 {
 	int ok = 1;
 #define GL_LOAD(name, ret, params, optional)                          \
 	gl.name = (PFN_gl##name)gl_proc("gl" #name);                  \
-	if (!gl.name && !(optional)) {                                \
+	if (!gl.name && !(optional) && !gl_may_lack(#name)) {         \
 		LOG("[recomp] gfx: the driver has no gl%s\n", #name); \
 		ok = 0;                                               \
 	}
@@ -2996,9 +3249,11 @@ static void make_statics(void)
 	gl.BindBuffer(GL_COPY_WRITE_BUFFER, g_dummy_buf);
 	static const uint8_t zero[256];
 	gl.BufferData(GL_COPY_WRITE_BUFFER, sizeof zero, zero, GL_STATIC_DRAW);
-	g_dummy_tbo = words_texture(g_dummy_buf);
 	ring_make();
+#if !defined(GFX_GLES)
+	g_dummy_tbo = words_texture(g_dummy_buf);
 	g_ring_tbo = words_texture(g_ring);
+#endif
 	uint32_t white[1] = { 0xFFFFFFFFu };
 	g_dummy2d =
 		gfx_tex_create(GFX_TEX_2D, F_A8R8G8B8, 1, 1, 1, GFX_USE_SAMPLE);
@@ -3058,6 +3313,22 @@ int gfx_init(void *sdl_window, int vsync)
 	GLint major = 0, minor = 0;
 	gl.GetIntegerv(GL_MAJOR_VERSION, &major);
 	gl.GetIntegerv(GL_MINOR_VERSION, &minor);
+#if defined(GFX_GLES)
+	int es32 = major * 10 + minor >= 32;
+
+	if (major * 10 + minor < 31) {
+		LOG("[recomp] gfx: OpenGL ES %d.%d; 3.1 is needed\n", major,
+		    minor);
+		return 0;
+	}
+	es_load(es32);
+	if (!gl.DrawElementsBaseVertex) {
+		LOG("[recomp] gfx: the driver has no base vertex draws\n");
+		return 0;
+	}
+	g_has_border = es32 || has_ext("GL_EXT_texture_border_clamp") ||
+		       has_ext("GL_OES_texture_border_clamp");
+#else
 	if (major * 10 + minor < 43) {
 		LOG("[recomp] gfx: OpenGL %d.%d; 4.3 is needed\n", major,
 		    minor);
@@ -3070,11 +3341,20 @@ int gfx_init(void *sdl_window, int vsync)
 		    tbs, RING_SEG / 4 * RING_NSEG);
 		return 0;
 	}
+#endif
 	gl.GetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &g_ubo_align);
 	if (g_ubo_align < 4)
 		g_ubo_align = 4;
 	g_has_s3tc = has_ext("GL_EXT_texture_compression_s3tc");
+#if defined(GFX_GLES)
+	/* FFXI_GL_S3TC=0 unpacks DXT as on a driver without it (tests) */
+	const char *s3tc = getenv("FFXI_GL_S3TC");
+
+	if (s3tc && s3tc[0] == '0')
+		g_has_s3tc = 0;
+#endif
 	g_has_mirror_once = major * 10 + minor >= 44 ||
+			    has_ext("GL_EXT_texture_mirror_clamp_to_edge") ||
 			    has_ext("GL_ARB_texture_mirror_clamp_to_edge") ||
 			    has_ext("GL_EXT_texture_mirror_clamp");
 	if (major * 10 + minor >= 46 ||
@@ -3084,7 +3364,8 @@ int gfx_init(void *sdl_window, int vsync)
 	const char *clip = getenv(
 		"FFXI_GL_CLIP"); /* 0: the shaders' z fixup, as without glClipControl (tests) */
 	if (gl.ClipControl &&
-	    (major * 10 + minor >= 45 || has_ext("GL_ARB_clip_control")) &&
+	    (major * 10 + minor >= 45 || has_ext("GL_ARB_clip_control") ||
+	     has_ext("GL_EXT_clip_control")) &&
 	    !(clip && clip[0] == '0')) {
 		gl.ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
 		g_clip01 = 1;
@@ -3102,8 +3383,10 @@ int gfx_init(void *sdl_window, int vsync)
 	GLuint vao;
 	gl.GenVertexArrays(1, &vao);
 	gl.BindVertexArray(vao);
+#if !defined(GFX_GLES) /* always so on ES */
 	gl.Enable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 	gl.Enable(GL_PROGRAM_POINT_SIZE);
+#endif
 	gl.Disable(GL_DITHER);
 	gl.FrontFace(GL_CCW);
 	gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -3113,11 +3396,10 @@ int gfx_init(void *sdl_window, int vsync)
 	make_statics();
 	g_vsync = vsync;
 	ctx_interval(vsync);
-	LOG("[recomp] gfx: OpenGL %d.%d on %s (%s)%s%s%s\n", major, minor,
-	    (const char *)gl.GetString(GL_RENDERER),
+	LOG("[recomp] gfx: OpenGL%s %d.%d on %s (%s)%s%s%s\n", GL_KIND, major,
+	    minor, (const char *)gl.GetString(GL_RENDERER),
 	    (const char *)gl.GetString(GL_VENDOR),
-	    g_has_s3tc ? ", S3TC" : ", no S3TC (DXT textures are not drawn)",
-	    g_clip01 ? ", clip control" : "",
+	    g_has_s3tc ? ", S3TC" : NO_S3TC, g_clip01 ? ", clip control" : "",
 	    g_ring_mapped ? ", persistent ring" : "");
 	return 1;
 }
@@ -3208,20 +3490,39 @@ static const char CHARS_GL[] =
 	"#ifdef GFX_VS\n"
 	/* D3D rows are GLSL columns */
 	"layout(std140, binding = 2) uniform CPB { mat4 P[128]; } B;\n"
+	"#ifdef GFX_ES\n"
+	"layout(location = 0) in vec4 a_a;\n"
+	"layout(location = 1) in vec4 a_b;\n"
+	"layout(location = 2) in vec4 a_na;\n"
+	"layout(location = 3) in vec4 a_nb;\n"
+	"layout(location = 4) in uvec2 a_bones;\n"
+	"layout(location = 5) in vec2 a_uv;\n"
+	"#else\n"
 	"layout(binding = 1) uniform usamplerBuffer vbt;\n"
 	"layout(binding = 2) uniform usamplerBuffer uvt;\n"
+	"#endif\n"
 	"out vec2 o_uv;\n"
 	"out vec4 o_col;\n"
 	"out float o_z;\n"
 	"out vec3 o_env;\n"
 	"const vec3 SIGN[4] = vec3[4](vec3(1.0), vec3(-1.0, 1.0, 1.0), vec3(1.0, -1.0, 1.0), vec3(1.0, 1.0, -1.0));\n"
-	"vec4 vw4(int b) { return uintBitsToFloat(uvec4(texelFetch(vbt, b).x, texelFetch(vbt, b + 1).x, texelFetch(vbt, b + 2).x,"
+	"#ifndef GFX_ES\n"
+	"vec4 vw4(int b) { return uintBitsToFloat(uvec4(texelFetch(vbt, b).x, texelFetch(vbt, b + 1).x, texelFetch(vbt, b + 2).x,\n"
 	" texelFetch(vbt, b + 3).x)); }\n"
+	"#endif\n"
 	"void main() {\n"
+	"#ifdef GFX_ES\n"
+	"  vec4 va = a_a, vb4 = a_b;\n"
+	"  vec3 na = a_na.xyz, nb = a_nb.xyz;\n"
+	"  uint bones = a_bones.x, mir = a_bones.y;\n"
+	"  o_uv = a_uv;\n"
+	"#else\n"
 	"  int vid = gl_VertexID, b = vid * 18;\n"
 	"  vec4 va = vw4(b), vb4 = vw4(b + 4);\n"
 	"  vec3 na = vw4(b + 8).xyz, nb = vw4(b + 12).xyz;\n"
 	"  uint bones = texelFetch(vbt, b + 16).x, mir = texelFetch(vbt, b + 17).x;\n"
+	"  o_uv = uintBitsToFloat(uvec2(texelFetch(uvt, 2 * vid).x, texelFetch(uvt, 2 * vid + 1).x));\n"
+	"#endif\n"
 	"  uint ba = bones & 0xffu, bb = (bones >> 8) & 0xffu;\n"
 	"  if ((D.at.z != 0u) != (gl_InstanceID != 0)) {\n"
 	"    ba = (bones >> 16) & 0xffu, bb = bones >> 24;\n"
@@ -3239,7 +3540,6 @@ static const char CHARS_GL[] =
 	"  pos.y -= pos.w * D.params.z;\n"
 	/* GL's window has D3D's rows: y negated */
 	"  gl_Position = vec4(pos.x, -pos.y, gl_clip_z(pos), pos.w);\n"
-	"  o_uv = uintBitsToFloat(uvec2(texelFetch(uvt, 2 * vid).x, texelFetch(uvt, 2 * vid + 1).x));\n"
 	"  o_env = vec3(0.0);\n"
 	"  if (E.kind.x > 0.0) {\n" /* stage 1's coordinates: camera space, LOCALVIEWER's reflection, then D3DTS_TEXTURE1 */
 	"    vec3 ne = normalize(mat3(E.wv) * n);\n"
@@ -3424,9 +3724,7 @@ int gfx_chars_draw(const GfxCharFrame *f)
 	st_cap(GL_STENCIL_TEST, &S.stencil_test, 0);
 	st_cap(GL_POLYGON_OFFSET_FILL, &S.poly_offset, 0);
 	st_cap(GL_CULL_FACE, &S.cull, 0);
-	if (S.poly_mode != GL_FILL)
-		gl.PolygonMode(GL_FRONT_AND_BACK, GL_FILL),
-			S.poly_mode = GL_FILL;
+	st_poly_mode(GL_FILL);
 	st_scissor(0, 0, 0, 0, 0);
 	BufBind b1, b2,
 		b3; /* bindings 1, 2 and 3 as set here (nothing else binds them) */
@@ -3506,7 +3804,7 @@ int gfx_chars_draw(const GfxCharFrame *f)
 			int u = et->type == GFX_TEX_CUBE ? UNIT0 + 2 :
 							   UNIT0 + 1;
 			st_texture(u, et->target, et->name);
-			st_sampler(u, sampler(&it->env_samp));
+			st_sampler(u, sampler_for(&it->env_samp, et));
 		}
 		struct {
 			float params[4];
@@ -3533,15 +3831,20 @@ int gfx_chars_draw(const GfxCharFrame *f)
 		 */
 		st_buffer(GL_UNIFORM_BUFFER, 2, &b2, g_ring, pal_at, pal_max);
 		ch_kind(&tk, 2);
+#if defined(GFX_GLES)
+		es_chars_streams(it->vb->name, it->uv->name);
+		ch_kind(&tk, 3);
+#else
 		st_texture(1, GL_TEXTURE_BUFFER, buf_texture(it->vb));
 		ch_kind(&tk, 3);
 		st_texture(2, GL_TEXTURE_BUFFER, buf_texture(it->uv));
+#endif
 		ch_kind(&tk, 4);
 		GfxTex *t = it->tex == g_rt ? g_dummy2d : it->tex;
 		g_rp.ch_tex += t != last_tex, last_tex = t;
 		st_texture(UNIT0, t->target, t->name);
 		ch_kind(&tk, 5);
-		st_sampler(UNIT0, sampler(&it->samp));
+		st_sampler(UNIT0, sampler_for(&it->samp, t));
 		ch_kind(&tk, 6);
 		st_ebo(it->ib->name);
 		ch_kind(&tk, 7);

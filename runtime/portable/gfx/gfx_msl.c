@@ -126,13 +126,14 @@ static const char WGSL_PRELUDE[] =
 	"fn xinf() -> f32 { var b = 0x7f800000u; return bitcast<f32>(b); }\n";
 
 #define WGSL(b) ((b)->glsl == 2)
-#define GLSL(b)                              \
-	((b)->glsl == 1 || (b)->glsl == 3 || \
-	 (b)->glsl == 4) /* Vulkan's, OpenGL's or deko3d's */
-#define GL(b)              \
-	((b)->glsl == 3 || \
-	 (b)->glsl == 4) /* OpenGL's, and deko3d's except for DK below */
+#define GLSL(b)                                                \
+	((b)->glsl == 1 || (b)->glsl == 3 || (b)->glsl == 4 || \
+	 (b)->glsl == 5) /* Vulkan's, OpenGL's, deko3d's or OpenGL ES's */
+#define GL(b)                                \
+	((b)->glsl == 3 || (b)->glsl == 4 || \
+	 (b)->glsl == 5) /* OpenGL's, and deko3d's except for DK below */
 #define DK(b) ((b)->glsl == 4)
+#define ES(b) ((b)->glsl == 5)
 
 /*
  * The back end's water (GfxFsKey.water), applied after the game's own color and
@@ -721,6 +722,11 @@ static void emit_fetch(Sb *b, const GfxVsKey *k, int reg)
 	}
 	if (WGSL(b)) {
 		wgsl_fetch(b, e, reg);
+		return;
+	}
+	if (ES(b)) {
+		sb_printf(b, "  float4 v%d = a%d%s;\n", reg, reg,
+			  e->type == GFX_D3DCOLOR ? ".zyxw" : "");
 		return;
 	}
 	if (b->glsl) {
@@ -1800,10 +1806,10 @@ char *gfx_glsl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
  * binding numbers stay the same in GL's separate name spaces), and the
  * clip-space z fix at the end (gfx_msl_vs_return).
  */
-char *gfx_gl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
-		      const uint32_t *vs_tokens, const uint32_t *ps_tokens)
+static char *gl_generate(int dialect, const GfxVsKey *vk, const GfxFsKey *fk,
+			 const uint32_t *vs_tokens, const uint32_t *ps_tokens)
 {
-	char *s = glsl_generate(3, vk, fk, vs_tokens, ps_tokens);
+	char *s = glsl_generate(dialect, vk, fk, vs_tokens, ps_tokens);
 	if (!s)
 		return NULL;
 	static const char SET[] = "set = 0, ";
@@ -1821,6 +1827,18 @@ char *gfx_gl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
 	sb_printf(&out, "%s%s", CLIP, s);
 	free(s);
 	return out.s;
+}
+
+char *gfx_gl_generate(const GfxVsKey *vk, const GfxFsKey *fk,
+		      const uint32_t *vs_tokens, const uint32_t *ps_tokens)
+{
+	return gl_generate(3, vk, fk, vs_tokens, ps_tokens);
+}
+
+char *gfx_gles_generate(const GfxVsKey *vk, const GfxFsKey *fk,
+			const uint32_t *vs_tokens, const uint32_t *ps_tokens)
+{
+	return gl_generate(5, vk, fk, vs_tokens, ps_tokens);
 }
 
 /*
@@ -1865,6 +1883,8 @@ static char *glsl_generate(int dialect, const GfxVsKey *vk, const GfxFsKey *fk,
 	for (int s = 0; s < GFX_NSTREAMS; ++s) {
 		if (dialect == 1 && !(smask & (1u << s)))
 			continue;
+		if (dialect == 5)
+			break;
 		if (dialect >=
 		    3) /* GL and deko3d: texture buffers (texel loads; Ryubing has no generic loads, which Mesa makes of storage buffers) */
 			sb_printf(
@@ -1877,6 +1897,11 @@ static char *glsl_generate(int dialect, const GfxVsKey *vk, const GfxFsKey *fk,
 				"layout(std430, set = 0, binding = %d) readonly buffer SB%d { uint w[]; } s%d;\n#define SW%d(i) s%d.w[i]\n",
 				1 + s, s, s, s, s);
 	}
+	/* OpenGL ES: attributes, the used registers' in order (es_streams) */
+	for (int r = 0, at = 0; dialect == 5 && r < GFX_NREGS; ++r)
+		if (vk->el[r].used)
+			sb_printf(&b, "layout(location = %d) in vec4 a%d;\n",
+				  at++, r);
 	if (vk->shadow)
 		sb_printf(
 			&b,

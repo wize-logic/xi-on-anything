@@ -161,6 +161,35 @@ static void test_rhw_edges(void)
 
 /* D3D's front faces are clockwise on the screen: quad() winds so, so CULL_CCW (3, the default) keeps it and
  * CULL_CW (2) drops it - a back end that flips y on the way to its own window must flip the facing too */
+/*
+ * An indexed draw whose lowest index is far from 0. Only its own vertices are
+ * copied, so vertex 0 would lie before them (GfxU.vofs).
+ */
+static void test_high_indices(void)
+{
+	static const uint16_t idx[6] = { 5000, 5001, 5002, 5002, 5001, 5003 };
+	UiVert v[4];
+	GfxDraw d;
+
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	defaults(&d);
+	layout_ui(&d);
+	quad(v, 8, 8, 24, 24, 0xFF00FF00u, 0.5f);
+	d.data[0] = v;
+	d.size[0] = sizeof(v);
+	d.u.vofs = -5000;
+	d.indices = idx;
+	d.index_size = 2;
+	d.prim = GFX_TRIANGLELIST;
+	d.count = 2;
+	gfx_draw(&d);
+	readback();
+	CHECK(px(8, 8) == 0xFF00FF00u && px(23, 23) == 0xFF00FF00u,
+	      "high indices inside: %08x %08x", px(8, 8), px(23, 23));
+	CHECK(px(7, 7) == 0xFF000000u && px(24, 24) == 0xFF000000u,
+	      "high indices outside: %08x %08x", px(7, 7), px(24, 24));
+}
+
 static void test_cull(void)
 {
 	GfxDraw d;
@@ -2003,6 +2032,7 @@ int main(int argc, char **argv)
 	test_fx_file();
 	test_clear();
 	test_rhw_edges();
+	test_high_indices();
 	test_cull();
 	test_world_tiles();
 	test_texture();

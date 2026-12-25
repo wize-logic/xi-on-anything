@@ -4,6 +4,9 @@
  * desktop, eglGetProcAddress on the Switch. No system GL header is needed,
  * since Windows ships only GL 1.1's and the Switch's Mesa only EGL's and
  * GLES's.
+ *
+ * The OpenGL ES 3.1 build (GFX_GLES) loads the same table. What ES lacks stays
+ * NULL, and its extensions' functions have an EXT or OES name (es_load).
  */
 #pragma once
 
@@ -130,6 +133,9 @@ enum {
 	GL_UNSIGNED_SHORT = 0x1403,
 	GL_UNSIGNED_INT = 0x1405,
 	GL_FLOAT = 0x1406,
+	GL_SHORT = 0x1402,
+	GL_UNSIGNED_SHORT_4_4_4_4 = 0x8033,
+	GL_UNSIGNED_SHORT_5_5_5_1 = 0x8034,
 	GL_UNSIGNED_SHORT_5_6_5 = 0x8363,
 	GL_UNSIGNED_SHORT_4_4_4_4_REV = 0x8365,
 	GL_UNSIGNED_SHORT_1_5_5_5_REV = 0x8366,
@@ -387,7 +393,19 @@ enum {
 	X(QueryCounter, void, (GLuint, GLenum), 1)                             \
 	X(GetQueryObjectiv, void, (GLuint, GLenum, GLint *), 1)                \
 	X(GetQueryObjectui64v, void, (GLuint, GLenum, GLuint64 *), 1)          \
-	X(IsBuffer, GLboolean, (GLuint), 1)
+	X(IsBuffer, GLboolean, (GLuint), 1)                                    \
+	X(DrawBuffers, void, (GLsizei, const GLenum *), 1)                     \
+	X(EnableVertexAttribArray, void, (GLuint), 1)                          \
+	X(DisableVertexAttribArray, void, (GLuint), 1)                         \
+	X(VertexAttribFormat, void,                                            \
+	  (GLuint, GLint, GLenum, GLboolean, GLuint), 1)                       \
+	X(VertexAttribIFormat, void, (GLuint, GLint, GLenum, GLuint), 1)       \
+	X(VertexAttribBinding, void, (GLuint, GLuint), 1)                      \
+	X(BindVertexBuffer, void, (GLuint, GLuint, GLintptr, GLsizei), 1)      \
+	X(CopyTexSubImage2D, void,                                             \
+	  (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei), 1)    \
+	X(DrawElementsBaseVertex, void,                                        \
+	  (GLenum, GLsizei, GLenum, const void *, GLint), 1)
 
 #define GL_DECLARE(name, ret, params, optional) \
 	typedef ret(GLAPI_CALL *PFN_gl##name) params;
