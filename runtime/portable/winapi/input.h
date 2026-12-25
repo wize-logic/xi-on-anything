@@ -83,4 +83,9 @@ void input_hold_pads(int hold);
  * 0: SDL's order. */
 void input_prefer_pad(uint32_t id);
 int input_pad_state(int index, PadState *out);
+/*
+ * The camera from a touch screen (platforms/anbernic): stands for the pads'
+ * right stick while it is away from 0, 0. SDL's axes, down positive.
+ */
+void input_touch_look(int x, int y);
 const char *input_pad_name(int index);

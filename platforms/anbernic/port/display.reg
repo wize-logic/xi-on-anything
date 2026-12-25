@@ -1,0 +1,26 @@
+REGEDIT4
+
+; The first start's display settings. The port's script puts the screen's size
+; in for WIDTH and HEIGHT: the window and the world fill it, borderless. The
+; menus are drawn at 640x480 and enlarged, to be readable on a small screen.
+[HKEY_LOCAL_MACHINE\SOFTWARE\PlayOnlineUS\SquareEnix\FinalFantasyXI]
+"0000"=dword:00000006
+"0001"=dword:WIDTH
+"0002"=dword:HEIGHT
+"0003"=dword:WIDTH
+"0004"=dword:HEIGHT
+"0007"=dword:00000001
+"0011"=dword:00000001
+"0017"=dword:00000001
+"0018"=dword:00000001
+"0019"=dword:00000001
+"0021"=dword:00000000
+"0022"=dword:00000001
+"0023"=dword:00000000
+"0029"=dword:0000000c
+"0034"=dword:00000003
+"0035"=dword:00000001
+"0036"=dword:00000000
+"0037"=dword:00000280
+"0038"=dword:000001e0
+"0040"=dword:00000000

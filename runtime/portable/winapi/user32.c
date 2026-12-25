@@ -31,6 +31,10 @@
 #include "../plat.h"
 #include "thunk.h"
 #include "user32.h"
+#ifdef XI_SECOND_SCREEN
+#include "second_screen.h"
+#include "svc/xi.h"
+#endif
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -1430,6 +1434,9 @@ static void apply_frame(Wnd *w)
 	int spaces =
 		SDL_GetHintBoolean(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, false);
 	SDL_SetWindowBordered(w->sdl, !popup || (full && spaces));
+#ifdef XI_SECOND_SCREEN
+	second_screen_game(w->sdl);
+#endif
 	SDL_SetWindowFullscreenMode(w->sdl, NULL);
 	SDL_SetWindowFullscreen(w->sdl, full);
 #endif
@@ -1525,11 +1532,17 @@ static void sh_CreateWindowExA(Guest *g)
 	{
 		w->sdl = g_adopt;
 		g_adopt = NULL;
+#ifdef XI_SECOND_SCREEN
+		second_screen_open(0, xi_game_dir());
+#endif
 		SDL_SetWindowTitle(w->sdl, ARG(2) ? ARGS(2) : "");
 		compositor_window(
 			w); /* shown already: what the compositor called it is known */
 		size_window(w);
 	} else {
+#ifdef XI_SECOND_SCREEN
+		second_screen_open(0, xi_game_dir());
+#endif
 		SDL_WindowFlags flags = SDL_WINDOW_HIDDEN |
 					(SDL_WindowFlags)gfx_window_flags();
 #if defined(_WIN32)

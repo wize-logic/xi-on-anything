@@ -49,7 +49,7 @@
         zig is the only compiler (XI_CC="zig cc -target ...", XI_CXX="zig c++ -target ...").
 
 The compilers are clang and clang++, or XI_CC and XI_CXX (each a command
-line).
+line). XI_JOBS limits how many run at once.
 
 Builds the same sources as tools/build.py's boot64/host64 targets, with
 plat_posix.c in place of plat_win.c. Needs clang (Xcode command line tools)
@@ -407,7 +407,8 @@ def compile_stale(sources, objdir, extra):
         print('compiling %d of %d' % (len(jobs), len(sources)))
         t0 = time.monotonic()
         failed = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
+        workers = int(os.environ.get('XI_JOBS') or os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(workers) as ex:
             for n, (cmd, rc) in enumerate(zip(jobs, ex.map(lambda c: subprocess.call(c, cwd=ROOT), jobs)), 1):
                 if rc:
                     failed.append(cmd[-3])

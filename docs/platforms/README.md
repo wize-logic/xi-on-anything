@@ -20,6 +20,7 @@ from you:
 | Xbox One / Series | Experimental | Developer Mode, sideloaded | [xbox-one.md](xbox-one.md) |
 | PS4 | Experimental | Jailbroken console, fake PKG | [ps4.md](ps4.md) |
 | Android (ARM64) | Experimental | Debug APK | [android.md](android.md) |
+| Anbernic handhelds (RG DS Plus) | In progress, not yet run on a device | PortMaster port, built on your PC | [anbernic.md](anbernic.md) |
 | Nintendo Switch | Experimental | Homebrew `.nro`, built on your PC | [switch.md](switch.md) |
 | Nintendo Wii | Experimental | Homebrew Channel app, built on your PC | [wii.md](wii.md) |
 

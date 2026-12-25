@@ -41,6 +41,9 @@
 #include "../discord.h"
 #include "../ui/uidraw.h"
 #include "vfs.h"
+#ifdef XI_SECOND_SCREEN
+#include "second_screen.h"
+#endif
 
 /* ---- what is remembered ---- */
 
@@ -1763,14 +1766,21 @@ static void draw(Ui *u, int w, int h)
 							   (float)w / 1024.0f;
 	float bx0 = floorf((w - 1024 * k) * 0.5f),
 	      by0 = floorf((h - 576 * k) * 0.5f);
+	const float ak = k, ax0 = bx0, ay0 = by0; /* the key art's */
+#ifdef XI_SECOND_SCREEN
+	/* a 4 inch screen: larger controls, past the box's empty sides */
+	k *= 1.4f;
+	bx0 = floorf((w - 1024 * k) * 0.5f);
+	by0 = floorf((h - 576 * k) * 0.5f);
+#endif
 	if (u->have_art && u->lobbywin.nsprites > 85) {
 		/* the backdrop over the screen, the key art in the box */
 		const DatSprite *s = &u->lobbywin.sprites[85];
 		for (uint32_t i = 0; i < s->nparts && i < 3; ++i) {
 			UiQuad q;
 			if (!strcmp(s->parts[i].name, "titlwin"))
-				part_quad(&q, &s->parts[i], bx0, by0,
-					  1024 * k / 640, 576 * k / 480, ONE,
+				part_quad(&q, &s->parts[i], ax0, ay0,
+					  1024 * ak / 640, 576 * ak / 480, ONE,
 					  1);
 			else
 				part_quad(&q, &s->parts[i], 0, 0, w / 640.0f,
@@ -2451,11 +2461,17 @@ int signin_run(const SigninSetup *setup, SigninResult *out)
 #ifdef __ANDROID__
 	full = 1; /* SDL hides Android's bars only when full screen */
 #endif
+#ifdef XI_SECOND_SCREEN
+	second_screen_open(1, setup->host_game);
+#endif
 	/* a macOS Space is only for a window with a frame (full screen hides it) */
 	SDL_Window *win = SDL_CreateWindow(
 		"FINAL FANTASY XI", ww, wh,
 		(mode >= 2 && !(full && c->space) ? SDL_WINDOW_BORDERLESS : 0) |
 			(SDL_WindowFlags)gfx_window_flags());
+#ifdef XI_SECOND_SCREEN
+	second_screen_game(win);
+#endif
 	if (win && full) {
 		SDL_SetWindowFullscreenMode(win, NULL);
 		SDL_SetWindowFullscreen(win, true);

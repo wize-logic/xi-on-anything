@@ -19,7 +19,8 @@ runtime/portable/    64-bit hosts: plat.h (+ plat_win.c, plat_posix.c), gwin (gu
   geometry/          SSE-order skinning kernels and their guarded adapters (opt-in)
   gfx/               the back ends: gfx_metal.m + gfx_msl*.c (Metal), gfx_vulkan.c and gfx_vulkan.cpp
                      (Vulkan; the C++ one is Android's, with gfx_worker* its render thread), gfx_d3d12.c
-                     + gfx_hlsl*.c (Direct3D 12), gfx_gl.c (OpenGL), gfx_webgpu.c, gfx_null.c;
+                     + gfx_hlsl*.c (Direct3D 12), gfx_gl.c (OpenGL, and OpenGL ES with
+                     gfx_gl_es.h), gfx_webgpu.c, gfx_null.c;
                      gfx_pass_plan.h, gfx_visibility_storage* (with the GLSL its SPIR-V comes from),
                      gfx_probe_* (keyed visibility), gfx_spirv.c
 host/                host64.c: the 64-bit game host; frame, scene, modern (Config > Advanced), padmap,
@@ -36,6 +37,8 @@ platforms/           each port's own code, packaging and tests (guides: docs/pla
   ios/               ios_main.c, the app icon
   macos/             the app icon
   linux/             kit.sh (what the launcher builds the Linux client from) and its Dockerfile
+  anbernic/          the handhelds' PortMaster port, the touch controls on the second screen,
+                     and the compiler's container
   windows/           ffximain.c (the 32-bit stand-in FFXiMain.dll), host64.rc and the icon
   switch/            switch_main.c, sdl_nx.c, tls_nx.c, the NPDM and defaults, tests/
   xbox/              the UWP app, sdl_uwp.c, its packaging and the console tools (platforms/xbox/README.md)
@@ -43,7 +46,8 @@ platforms/           each port's own code, packaging and tests (guides: docs/pla
 tests/               runtime/ (difftest.c: original vs translation; boot.c, boot64.c; vfs), gfx/,
                      geometry/, host/, addons/ (the test addons and their scripts), tools/
 tools/               the build: build.py (MSVC), build_posix.py (clang), build_mingw.py, build_ios.py,
-                     build_android.py + build_android_apk.py, build_switch.py, build_web.py; buildinfo.py,
+                     build_android.py + build_android_apk.py, build_switch.py, build_anbernic.py,
+                     build_web.py; buildinfo.py,
                      thirdparty.py (builds third_party/), vendor.py (refreshes it); prepare.py and unpack.py;
                      setup.py and install.py (the installs, run by install-source.sh and setup.command);
                      lint.py (the style check, docs/style.md)

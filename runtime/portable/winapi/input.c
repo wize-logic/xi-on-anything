@@ -580,10 +580,23 @@ static void zoom_tick(SDL_Gamepad *p)
 	}
 }
 
+static SDL_AtomicU32 g_look; /* input_touch_look: x low, y high */
+
+void input_touch_look(int x, int y)
+{
+	SDL_SetAtomicU32(&g_look, (uint16_t)x | (uint32_t)(uint16_t)y << 16);
+}
+
 static Sint16 pad_axis(SDL_Gamepad *p, SDL_GamepadAxis a)
 {
 	if (SDL_GetAtomicInt(&g_hold))
 		return 0;
+	const uint32_t look = SDL_GetAtomicU32(&g_look);
+
+	if (look && a == SDL_GAMEPAD_AXIS_RIGHTX)
+		return (Sint16)(look & 0xFFFF);
+	if (look && a == SDL_GAMEPAD_AXIS_RIGHTY)
+		return (Sint16)(look >> 16);
 	if (a == SDL_GAMEPAD_AXIS_RIGHTY && zoom_on() &&
 	    (g_zstate == Z_WAIT || g_zstate == Z_ZOOM))
 		return 0;

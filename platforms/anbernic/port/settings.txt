@@ -1,0 +1,11 @@
+# XI on Anything: settings for this handheld.
+# One "name=value" a line. Lines that start with # are skipped.
+
+# Your server and account. The password is plain text on this card: use one
+# you use nowhere else, or leave it empty and type it on the bottom screen.
+server=
+user=
+password=
+
+# Frames a second: 30 or 60.
+fps=30

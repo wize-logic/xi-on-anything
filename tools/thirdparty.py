@@ -130,8 +130,15 @@ def build_make(name, m, out, stamp, key):
         shutil.rmtree(work)
     shutil.copytree(os.path.join(ROOT, 'third_party', name), work)
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=MIN_MACOS)
+    # XI_HOST_CC: CC builds for another machine (tools/build_anbernic.py),
+    # so LuaJIT's own tools need this one's compiler, and its archive AR
+    cross = []
+    if os.environ.get('XI_HOST_CC'):
+        cross = ['HOST_CC=' + os.environ['XI_HOST_CC'], 'TARGET_SYS=Linux',
+                 'TARGET_AR=' + ' '.join(AR) + ' rcus']
     r = subprocess.run(['make', '-C', 'src', '-j%d' % (os.cpu_count() or 4), 'BUILDMODE=static', 'CC=' + ' '.join(CC + PIE),
-                        'XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT', 'libluajit.a'],
+                        'XCFLAGS=-DLUAJIT_ENABLE_LUA52COMPAT'] +
+                       cross + ['libluajit.a'],
                        cwd=work, env=env, capture_output=True, text=True)
     if r.returncode:
         raise SystemExit('%s: make failed:\n%s' % (name, (r.stdout + r.stderr)[-3000:]))

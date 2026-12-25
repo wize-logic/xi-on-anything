@@ -1,0 +1,31 @@
+{
+  "version": 3,
+  "name": "xionanything.zip",
+  "items": [
+    "XI on Anything.sh",
+    "xionanything"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "XI on Anything",
+    "porter": [
+      "xi-on-anything"
+    ],
+    "desc": "FINAL FANTASY XI, recompiled from your own copy of the game.",
+    "desc_md": null,
+    "inst": "Copy your FINAL FANTASY XI folder into xionanything/gamedata. Put your server and account in xionanything/settings.txt.",
+    "inst_md": null,
+    "genres": [
+      "rpg"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": true,
+    "runtime": null,
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": "2.31"
+  }
+}

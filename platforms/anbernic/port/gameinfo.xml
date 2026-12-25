@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./XI on Anything.sh</path>
+    <name>XI on Anything</name>
+    <desc>FINAL FANTASY XI, recompiled from your own copy of the game.</desc>
+    <image>./xionanything/screenshot.jpg</image>
+    <genre>Role Playing Game</genre>
+  </game>
+</gameList>
