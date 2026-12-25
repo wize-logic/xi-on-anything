@@ -32,8 +32,11 @@ The PC client expects far more memory than 88 MB. The port makes it fit like thi
 - **Guest memory stays little-endian.** The generated code reads and writes it only through
   `rd*`/`wr*` (`runtime/guest.h`), which byte-swap on the Wii.
 - **The translation is smaller.** `XI_TRANSLATE_WII` turns on cuts that drop register and flag moves
-  nobody reads, keep the x87 stack in locals and fuse x87 compares (`recomp/wii_cuts.py`). Hot code
-  stays in MEM1. Cold code can live in a paged region (`xicode`) read from the card on demand.
+  nobody reads, keep the x87 stack in locals and fuse x87 compares (`recomp/wii_cuts.py`). More of
+  them rest on the compiler's calling convention (`recomp/wii_abi.py`): registers a function gives
+  back are not saved a second time, and return addresses nobody reads are left out. Hot code stays in
+  MEM1. With `--page-code`, code the game rarely runs goes to the swap file at start-up, and the guest
+  gets its memory (step 2). It is linked just under MEM1, so calls to it need no stub.
 - **The engine is held to the PS2 client's limits.** The PS2 version fits in 32 MB, so its caps are a
   safe guide: at most 15 characters drawn, nearest first, the PS2's model detail, and actors that are
   off screen not posed. The settings are in `platforms/wii/wii.reg`.
@@ -115,6 +118,29 @@ character draws. This uses the same step in camera space. Point and
 spot lights keep full precision. Check moving characters and camera
 turns for changes in shading.
 
+`--page-code` gives the guest about 8 MB more memory:
+
+```sh
+python3 tools/build_wii.py host --layout platforms/wii/layout/markets-2025-11-12.ld \
+    --page-code platforms/wii/layout/keep-2025-11-12.txt
+```
+
+It writes `build/wii/xi-on-anything-paged.dol`. The file names the game
+functions that stay in memory: those that ran in recorded replays. The
+others come with the DOL. At start-up they are written to the swap file,
+read back and compared, and their memory goes to the guest. A call to one
+of them reads it back, eight pages at a time. If the card fails the check,
+the code stays where it is. `FFXI_WII_CODEPAGE=0` keeps it there too, and
+`FFXI_WII_CODEPOOL_KB` (512) is the memory for code read back.
+
+With up to 50 characters, full draw distance and spells, the host runs out
+of MEM2 at its usual 33 MB. `FFXI_WII_HOST_MB=37` gives it part of what this
+build frees.
+
+To make the file for another client, build the test client with
+`XI_GEN_CFLAGS=-finstrument-functions`, play replays in it with
+`FFXI_CODE_SETS=<file>`, and run `tools/wii_hotset.py --keep`.
+
 Other targets:
 
 | Target | What |
@@ -167,6 +193,7 @@ kept.
 - **Widescreen**: follow Wii Settings, always 4:3, or always 16:9.
 - **FPS counter**: shows the frame rate in the game's top-right corner.
 - **Game folder**: `sd:/xi/FINAL FANTASY XI` by default. Left and Right swap `sd:/` and `usb:/`.
+  With the game on a USB drive, the game waits up to 10 s for the drive, then goes back to the launcher.
 - **Check for updates** fetches HorizonXI's game updates on the console (below).
 - **Exit** goes back to the loader.
 
@@ -190,7 +217,35 @@ the update zips the launcher downloaded, the same way the console does. `--check
 `python3 tools/wii_play_report.py --card <card>` for the newest session, or add `--all`. It lists
 each zone with its load time and frame rate, the stalls, memory trouble and how the session ended.
 Zones and frame rate need `FFXI_WII_ZONE_TIME=1` in `meta.xml`, and memory at each zone-in needs
-`FFXI_HEAP_LOG=zone`.
+`FFXI_HEAP_LOG=zone`. `FFXI_FILE_LOG_KB=512` logs each game file of 512 KB or more as it is read,
+so the report can name the file behind each big heap ask.
+
+**A city route to measure.** Play is judged by its waits, not by the frame rate of a still view.
+`tools/replay/wii-walk.txt` visits Bastok Markets, Port Bastok, Bastok Mines and Markets again with
+30 geared players each, then Markets with 150. Each zone change loads the city's DATs, so the route
+shows what loading costs. Run it with the play settings above plus `FFXI_WII_FAULTMAP=1`, and read
+its log with `tools/wii_play_report.py`. Its first problem line is the time spent waiting on the
+swap file. `FFXI_AUTO_WALK=1` walks and turns, but the replay's characters do not draw while it
+does, so the route runs without it. `FFXI_AUTO_KEYS=208:8:11` holds a key (a DirectInput code)
+from 8 to 11 seconds after each zone-in: 208 looks up, 200 looks down, 203 and 205 turn.
+
+`FFXI_AUTO_ROUTE=<folder>` runs the character round an area along a route that
+clears its walls: `<folder>/<zone>.txt`, starting `FFXI_AUTO_ROUTE_S` seconds
+after the zone-in. `tools/replay/routes/` has 40 towns, fields and dungeons. The
+`[route]` lines say how far it ran and whether it got stuck. To plan another
+area, have the PC's test client write its walls with `FFXI_MAP_DUMP=<folder>`,
+then run `tools/replay/route.c` on them. A scene's `--players-along` puts groups
+of people along the same route.
+
+To find who causes the swap faults, add `FFXI_WII_FAULTRING=1` and `FFXI_WII_HEAPSITES=1`. Once a
+minute the log's `[faultpc]` lines list the code addresses with the most fault time, and its
+`[heapsites]` lines list who allocated the small heap blocks that faulted. Turn a code address into
+a function with devkitPPC's `powerpc-eabi-addr2line -f -i -e build/wii/xi-on-anything.elf`.
+
+**Crashes.** Before the red crash screen, the game writes the registers and callers to its log and to
+`crash.txt` beside it. The report shows them, with function names when the PC has the same build.
+The screen can take up to 15 s to appear while the card is written. A crash with interrupts off gets
+the screen alone. `FFXI_WII_CRASHTEST=<seconds>` crashes the game on purpose, to check this.
 
 ### Repeated builds with Wiiload
 
@@ -421,6 +476,20 @@ For a CPU profile, add `FFXI_WII_PROFILE_ZONE=235 FFXI_WII_PROFILE=14,10,300`.
 This samples for ten seconds starting about 14 seconds after the first
 map frame in Markets. Remove the profiler for the timing run.
 
+To profile a session played from the card, set `FFXI_WII_PLAY_PROFILE=100`. It samples 100 times
+a second for the whole session and adds about 1.7 KB a second to the card's log. Then run
+`python3 tools/wii_play_profile.py host64.log --elf <the ELF of that build>` for the milliseconds
+a frame of each function, over all of play and over its slowest and fastest quarters.
+
+To see which draws the processor still prepares one by one, set `FFXI_GX_SLOWLOG=1`. Every five
+seconds a `[slow]` line gives their number, vertices and milliseconds a frame, by the game's call.
+Timing the game's own calls beside them costs 1 to 4 ms a frame. `FFXI_GX_SLOWLOG=2` times one
+frame in 16, for real play.
+
+Some state hangs the console's GPU and draws fine in Dolphin. Run each new way of drawing in
+Dolphin with `FFXI_GX_VERIFY=2`: every command is checked against GX's rules, inside display lists
+too, and a `GXRULES` line names each rule broken.
+
 For a folded profile of the 2025-11-12 client, pass
 `--build 2025-11-12` to `tools/wii_classify.py`. Give it the frame
 count during sampling and the same `--hz` used for the recording.
@@ -519,6 +588,7 @@ These are on by default. Each has a switch back, set as an argument (`FFXI_X=0`)
 | Native GX zone draws, with a fallback per submesh | `FFXI_GX_ZONEGX=0` |
 | Terrain display lists use up to 2688 KB | `FFXI_GX_ZONE_KB=2048` |
 | Native GX lighting on terrain strips | `FFXI_GX_ZONEGX_MARKET_LIGHTS=0` |
+| Terrain GX cannot light keeps its light in its colours, in 768 KB (at most 1024) | `FFXI_GX_ZONEGX_OWN_KB=0` |
 | Zone lists keyed without fog values | `FFXI_GX_ZONE4_FOGKEY=1` (the old key) |
 | Zone lamps lit by GX, the zone cull | `FFXI_GX_LAMPSGX`, `FFXI_GX_ZONECULL` |
 | Check the nearest vertex when a light falls inside a mesh's box | `FFXI_GX_POINTVTX=0` |
@@ -531,22 +601,58 @@ These are on by default. Each has a switch back, set as an argument (`FFXI_X=0`)
 | Native posing in single precision | `FFXI_KZPOSE` |
 | Keep pose data in MEM1 when it fits | `FFXI_KZPOSE_MEM1=0` |
 | The ground shadow walked natively | `FFXI_GX_SHADOWRX=0` |
+| Real shadows laid on the ground by GX | `FFXI_GX_SHADOWCAST=0`, or `=1` for the processor's own native walk |
+| Each character's shape for its real shadow drawn once, not once a mesh | `FFXI_GX_SHAPES=0` |
+| Doors, moving parts and effect models from the town's kept lists | `FFXI_GX_TOWNDRAWS=0` |
+| The glow a spell gives a character, placed by GX, once a mesh | `FFXI_GX_SHINE=0` |
+| Meshes the game never changes (effects, rain) kept as lists | `FFXI_GX_MESH_KB=0`, else their memory (384) |
+| The shimmer of heat from one copy of the picture | `FFXI_FXDRAW_SHIMMER=0` |
+| An effect's draw state kept and sent again (2: check it) | `FFXI_GX_FXKEEP=0` |
+| Files opened from their own folder, not from the root | `FFXI_WII_FOLDERS=0` |
 | The native writer for DrawPrimitiveUP (interface, shadows, names) | `FFXI_GX_UPWRITER=0` |
 | Lights derived once per light and view | `FFXI_LIGHTCACHE` |
 | Matrix math, environment getters and `_ftol` natively | `FFXI_MATHFAST=0`, `FFXI_ENVGET=0`, `FFXI_FTOL` |
 | Fast exact `sqrt` and `sqrtf` | `FFXI_WII_FASTSQRT=0` |
 | The Wii uses the PS2's minimum of 15 characters, nearest first | `FFXI_WII_CHARS_MAX=24`, `FFXI_NEARFIRST=0` |
 | The PS2's object cap, and off-screen actors not posed | `FFXI_DISPOBJ=0`, `FFXI_PS2_POSE=0` |
+| The PS2's lower character limits of 2012: 20 in Whitegate, 30 in Port Jeuno, 40 to 45 after a slow frame | `FFXI_DISPOBJ_2012=0` |
+| A zone's dialogue read a message at a time, not whole (2: compare with the game's way) | `FFXI_ZONE_TEXT=0` |
+| A zone's weathers in the idle Extend heap, not in the Data heap | `FFXI_WEATHER_EXTEND=0` |
+| One sun, not two, in the zones the PS2 lights with one (with `FFXI_PS2_ENGINE=1`) | `FFXI_PS2_ONESUN=0` |
+| No battle effects between others, and none started while memory is short | on with `FFXI_PS2_FXFILTER=0x14100` |
 | A MEM2 floor for the zone lists | `FFXI_GX_MEM_FLOOR_KB=0` |
+| Memory for the native zone draws set aside at the start | `FFXI_GX_ZONEGX_RESERVE=0` |
+| A full Data heap borrows from the Elem heap, then from Extend | `FFXI_HEAP_SPILL=0` |
+| Characters near lamps and fading ones skinned by GX too | `FFXI_GX_PALSKIN_BOX=0` |
+| Large models skinned by GX with little memory too | `FFXI_GX_PALSKIN_BIG=0` |
 | `GX_PixModeSync` before TEV register loads (fixes crowd colours) | `FFXI_GX_TEVREGSYNC` |
 | Speculative cache access | `FFXI_WII_SPD0=0` |
 | Freed heap pages dropped, and the write-behind cleaner | `FFXI_WII_DISCARD`, `FFXI_WII_CLEAN=0` |
 | x87 compares fused into one C compare (at translation) | `XI_RECOMP_X87CMP=0` |
+| Registers moved by the calling convention (at translation) | `XI_RECOMP_ABI=0`, which turns off the next row too |
+| No second save of a kept register, no return address nobody reads, `esp` known after a call (at translation) | `XI_RECOMP_SAVES=0`, `XI_RECOMP_RETS=0`, `XI_RECOMP_ESP=0` |
+| Calls of functions of up to 14 instructions replaced by their code (at translation) | `XI_RECOMP_INLINE=0`, or another size |
+| Signed compares as one C compare, the x87's control word and top stored only when changed (at translation) | `XI_RECOMP_COND=0`, `XI_RECOMP_X87TOP=0` |
 | Hot code first in `.text` (at link) | `XI_WII_LAYOUT=none` |
 
-Built but off: `FFXI_WII_GHEAP_DISCARD` (size-class heap frees), `FFXI_PS2_RESFREE` (resources freed
-at their last release), `FFXI_WII_DATDIRECT` (sector-direct DAT reads) and
-`FFXI_GX_CREATOR_PRELIT` (a direct writer for character creation).
+After a change to the translator's cuts, check the translation two ways:
+
+- `python3 tools/wii_xlat_diff.py OLD_DIR` runs every function of an older translation and the new
+  one on the same made-up memory and compares what they leave. It takes about six minutes. `--make`
+  writes the older one.
+- `XI_RECOMP_POISON=1` marks every register and stack slot the cuts say nobody reads. Build
+  `be-game --native` from that translation and play scenes: a `[poison]` line in its log is a fault in
+  the cuts.
+
+Built but off: `FFXI_WII_LOADSHARE` (short turns for the game thread while a file-loading
+thread waits; the game's calls into the host let it in too, `FFXI_WII_CALLPOINTS=0` leaves the ends
+of its loops alone), `FFXI_WII_GHEAP_DISCARD` (size-class heap frees), `FFXI_PS2_RESFREE` (resources freed
+at their last release), `FFXI_WII_DATDIRECT` (sector-direct DAT reads),
+`FFXI_WII_FILEPAGES` (DAT reads into game memory become file-backed pages, which the pager reads on
+first touch and drops unwritten; `FFXI_WII_FILEPAGES_KB` sets the smallest read, 1024 by default, and
+the game reads DATs 256 KB at a time, so use 64; `FFXI_WII_FILEAHEAD` sets the pages a read, 64
+by default) and `FFXI_GX_CREATOR_PRELIT` (a direct writer for
+character creation).
 
 Other useful switches: `FFXI_WII_GFX=0` (draw nothing), `FFXI_WII_WIDESCREEN=0|1`,
 `FFXI_WII_SWAP_MB` (the swap file's size), `FFXI_WII_STACK_KB` (thread stacks), `FFXI_WII_PROFILE`

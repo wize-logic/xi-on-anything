@@ -259,7 +259,7 @@ def compile_many(srcs,
     return [j[1] for j in todo]
 
 
-def tls_scripts():
+def tls_scripts(paged=()):
     """libogc's linker scripts with thread-local storage added.
 
     libogc's have no .tdata/.tbss rules and no TLS segment, so every
@@ -269,9 +269,14 @@ def tls_scripts():
     block starts with a copy of .sdata2. Unwind tables are dropped unless
     XI_WII_KEEP_EH=1: nothing reads them, and they cost over 1 MB of MEM1 in
     the game.
+
+    paged: input sections for the paged code region. They are linked in
+    xicode, at CODE_REGION, and loaded at xi_code_blob, after the .bss. The
+    heap starts past them, at xi_heap1_from or later (link_dol). What is
+    between becomes frames of the pager.
     """
     src = tc.DKP / 'devkitPPC/powerpc-eabi/lib'
-    out = OUT / 'ld'
+    out = OUT / ('ld-paged' if paged else 'ld')
     out.mkdir(parents=True, exist_ok=True)
     common_tls = (out / 'libogc_common_tls.ld').as_posix()
     rvl = (src / 'rvl.ld').read_text().replace('INCLUDE libogc_common.ld',
@@ -306,16 +311,50 @@ def tls_scripts():
             '.eh_frame_entry.*) }\n', 1)
     common += ('\nASSERT(__xi_sdata2_end - __SDATA2_START__ <= 0x1000, '
                '".sdata2 is over the 4 KB a thread block keeps for it")\n')
+    if paged:
+        head = 'PHDRS {\n\tstub PT_LOAD FLAGS(5);\n'
+        at = '\n\t. = 0x80003f00;\n'
+        arena = '\tPROVIDE_HIDDEN( __Arena1Lo = (. + 0x1f) &~ 0x1f );\n'
+        if (rvl.count(head) != 1 or rvl.count(at) != 1 or
+                common.count(arena) != 1):
+            raise SystemExit(f'{src}: libogc\'s linker scripts changed')
+        names = (out / 'paged.ld').as_posix()
+        Path(names).write_text(''.join(f'*({s})\n' for s in paged),
+                               encoding='utf-8')
+        rvl = rvl.replace(head, head + '\txicode PT_LOAD FLAGS(5);\n')
+        # Before .text's own rule, which would take them.
+        rvl = rvl.replace(
+            at, f'\n\txicode 0x{CODE_REGION:x} : {{\n'
+            '\t\txi_code_start = .;\n'
+            f'\t\tINCLUDE "{names}"\n'
+            '\t\txi_code_end = .;\n'
+            '\t} :xicode = 0\n' + at)
+        common = common.replace(
+            arena, '\txi_code_blob = (. + 0xfff) & ~0xfff;\n'
+            '\txi_heap1_start = MAX((xi_code_blob + SIZEOF(xicode) + 0xfff)'
+            ' & ~0xfff, xi_heap1_from);\n'
+            '\tPROVIDE_HIDDEN( __Arena1Lo = xi_heap1_start );\n')
     (out / 'rvl.ld').write_text(rvl)
     (out / 'libogc_common_tls.ld').write_text(common)
     return out
 
 
-def elf_to_dol(elf, dol, skip=('xicode',)):
+# Where the paged code is linked (XI_MMU_CODE, mmu_wii.h).
+CODE_REGION = 0x7F000000
+# Where the game's heap starts in MEM1. It needs the 3.1 MB above: GX's FIFO,
+# the first tables and stacks. What the program leaves free below this goes to
+# the pager, so a smaller program means more frames.
+HEAP1_FROM = 0x814ED000
+
+
+def elf_to_dol(elf, dol, skip=('xicode',), moved=None):
     """A DOL from an ELF's sections, leaving out those in skip.
 
+    moved: {section: address}, sections loaded somewhere else than they are
+    linked.
+
     elf2dol works from segments, and the linker puts the paged code region
-    (xicode, at 0x20000000) in one segment with the program's own sections.
+    (xicode, at CODE_REGION) in one segment with the program's own sections.
     Each section is padded to 32 bytes, which Dolphin needs to boot the game.
     """
     b = Path(elf).read_bytes()
@@ -338,7 +377,12 @@ def elf_to_dol(elf, dol, skip=('xicode',)):
     text, data, bss = [], [], []
     for s in secs:
         typ, fl, addr, off, size = s[1], s[2], s[3], s[4], s[5]
-        if not fl & shf_alloc or not size or name_of(s) in skip:
+        if not fl & shf_alloc or not size:
+            continue
+        if moved and name_of(s) in moved:
+            data.append((moved[name_of(s)], b[off:off + size]))
+            continue
+        if name_of(s) in skip:
             continue
         if typ == sht_nobits:
             bss.append((addr, size))
@@ -435,17 +479,71 @@ def check_paired_singles(objs):
 # which keep what is in flight for the watchdog and count failed allocations.
 WRAPS = ('IOS_Open', 'IOS_Close', 'IOS_Seek', 'IOS_Read', 'IOS_Write',
          'IOS_Ioctl', 'IOS_Ioctlv', 'malloc', 'calloc', 'realloc', 'memalign',
-         'aligned_alloc', 'free')
+         'aligned_alloc', 'free', '_sbrk_r')
 
 
-def link_dol(objs, name, libs, code_region=False, link=(), relocs=False):
+def paged_at(elf):
+    """Where a program's paged code is loaded, checked to be free memory."""
+    out = run([tc.tool('nm'), elf], capture_output=True, text=True).stdout
+    at = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[2] in ('xi_code_blob', '__bss_end',
+                                            'xi_code_start', 'xi_code_end'):
+            at[parts[2]] = int(parts[0], 16)
+    size = at['xi_code_end'] - at['xi_code_start']
+    start, bss_end = at['xi_code_blob'], at['__bss_end']
+    # 0x817e0000: XI_DOL_ARGS_AT (launcher_core.h). The heap needs some too.
+    if start % 4096 or start < bss_end or start + size > 0x81700000:
+        raise SystemExit(f'{elf}: the paged code does not fit at {start:#x} '
+                         f'({size >> 10} KB, .bss ends at {bss_end:#x})')
+    print(f'paged code: {size / 2**20:.2f} MB, loaded at {start:#x}')
+    return start
+
+
+def paged_functions(objs, keep):
+    """The sections of the translated functions that keep does not name.
+
+    keep has a function a line. Only whole translated functions are paged:
+    our own code may run where a page cannot be waited for.
+    """
+    named = set()
+    for line in (ROOT / keep).read_text().splitlines():
+        if line.strip() and not line.startswith('#'):
+            named.add(line.split()[0])
+    out = run([tc.tool('objdump'), '-h'] + [str(o) for o in objs],
+              capture_output=True,
+              text=True).stdout
+    found = dict.fromkeys(
+        re.findall(r' \.text\.(f_[0-9a-f]{8})\s+[0-9a-f]+', out))
+    lost = sorted(named - set(found))
+    if lost:
+        some = ', '.join(lost[:4])
+        raise SystemExit(f'{keep}: {len(lost)} functions are not in this '
+                         f'translation ({some})')
+    paged = ['.text.' + f for f in found if f not in named]
+    print(f'{keep}: {len(named)} functions stay in memory, '
+          f'{len(paged)} are paged')
+    return paged
+
+
+def link_dol(objs,
+             name,
+             libs,
+             code_region=False,
+             link=(),
+             relocs=False,
+             paged=(),
+             heap1_from=0):
     """objs into build/wii/<name>.elf and .dol.
 
     code_region: the program has a paged code region (section xicode, at
-    0x20000000). It goes to <name>_code.bin, which the MMU pages in from the
+    CODE_REGION). It goes to <name>_code.bin, which the MMU pages in from the
     card, and the DOL is made without it. relocs: the ELF keeps its code's
     and data's relocations, for wii_layout.py's compare of two links. The DOL
-    is the same bytes either way.
+    is the same bytes either way. paged: input sections for the code region,
+    which the DOL brings along (tls_scripts). heap1_from: the heap in MEM1
+    starts there at the earliest.
     """
     elf, dol = OUT / (name + '.elf'), OUT / (name + '.dol')
     if name.startswith('xi-on-anything'):
@@ -455,13 +553,15 @@ def link_dol(objs, name, libs, code_region=False, link=(), relocs=False):
     rsp.write_text(''.join(f'"{o}"\n' for o in objs))
     link = ['-Wl,--wrap=' + f for f in WRAPS] + list(link)
     if code_region:
-        link.append('-Wl,--section-start=xicode=0x20000000')
+        link.append(f'-Wl,--section-start=xicode={CODE_REGION:#x}')
+    if paged:
+        link.append(f'-Wl,--defsym=xi_heap1_from={heap1_from:#x}')
     if relocs:
         link.append('-Wl,--emit-relocs')
     run([tc.tool('gcc'), '-g'] + MACHDEP + link + [
         '-Wl,-Map,' + str(OUT / (name + '.map')), '-Wl,--gc-sections', '@' +
         str(rsp), '-L' + str(tc.PORTLIBS / 'lib'), '-L' +
-        str(tc.LIBOGC / 'lib/wii'), '-B' + str(tls_scripts())
+        str(tc.LIBOGC / 'lib/wii'), '-B' + str(tls_scripts(paged))
     ] + libs + ['-o', full])
     if relocs:
         run([tc.tool('objcopy'), '--remove-section=.rela.debug*', full])
@@ -471,6 +571,8 @@ def link_dol(objs, name, libs, code_region=False, link=(), relocs=False):
         print(f'code region: {code} ({code.stat().st_size / 1024:.0f} KB)')
         elf_to_dol(full, dol)
         shutil.copyfile(full, elf)
+    elif paged:
+        elf_to_dol(elf, dol, moved={'xicode': paged_at(elf)})
     else:
         elf_to_dol(elf, dol)
     print('built', dol, f'({dol.stat().st_size / 1e6:.2f} MB)')
@@ -488,7 +590,8 @@ def sd_stage():
 WII = [
     f'{PLAT}/{f}' for f in ('app_wii.c', 'net_stream.c', 'mmu_wii.c',
                             'tls_wii.c', 'ios_trace.c', 'heap_watch.c',
-                            'exit_wii.c', 'dvm_cache_fix.c')
+                            'exit_wii.c', 'dvm_cache_fix.c',
+                            'launcher/launcher_core.c', 'loader/go.S')
 ]
 LIBS = ['-lfat', '-lwiiuse', '-lbte', '-logc', '-lm']
 PLAT_TEST = [
@@ -507,6 +610,9 @@ def plat_test(a):
     # program both ways, so every call into or out of it is a long one.
     objs += compile_many([f'{PLAT}/tests/wii_code_test.c'], 'plat-test-code',
                          ['-mlongcall'])
+    # The same with its paged code in the DOL, moved to the swap file at the
+    # start (xi_mmu_code_blob).
+    link_dol(objs, 'plat_test_stow', LIBS, paged=['xicode'])
     dol = link_dol(objs, 'plat_test', LIBS, code_region=True)
     shutil.copyfile(OUT / 'plat_test_code.bin',
                     sd_stage() / APP_DIR / 'plat_test_code.bin')
@@ -784,13 +890,16 @@ def launcher_app(a):
 GAME_WII = [
     f'{PLAT}/{f}'
     for f in ('main_wii.c', 'pads_wii.c', 'sdl_wii.c', 'net_wii.c',
-              'mbedtls_wii.c', 'fastsqrt.c', 'tests/wii_pager_test.c')
-] + ['runtime/portable/memsites.c', 'runtime/portable/codesets.c']
+              'mbedtls_wii.c', 'fastsqrt.c', 'crash_dump.c',
+              'play_profile.c',
+              'tests/wii_pager_test.c')
+] + ['runtime/portable/memsites.c']
 # Wii-only GX drawing of the zone and the characters (host/*.inc come in
 # through host64.c). Portable native helpers live in build_posix.HOST_SOURCES.
 GAME_HOST = [
     f'host/{f}.c'
-    for f in ('gxchars', 'gxchars_core', 'gxworld', 'gxzone', 'gxzone_core')
+    for f in ('gxchars', 'gxchars_core', 'gxworld', 'gxzone', 'gxzone_core',
+              'actfast', 'fxdraw', 'fxfast', 'mapfast', 'occl')
 ]
 # The GX graphics back end and what it reads the game's frames with.
 GAME_GFX = [
@@ -910,20 +1019,25 @@ def host(a):
     # RD is the constant 0 in FFXiMain's translation, so the runtime refuses
     # an image off its base. There is no separate RD build. FFXi.dll's
     # translation has its own base.
+    game = []
     for gen, part, rd in ((GEN_ALL, gen_all, ['-DXI_RD_ZERO']), (GEN_FFXI,
                                                                  gen_ffxi, [])):
-        objs += compile_many(part,
+        game += compile_many(part,
                              gen.replace('generated/', 'gen-') + tag,
                              ['-I' + str(ROOT / gen), '-w', '-Os'] + rd + fpx,
                              jobs)
+    objs += game
+    paged = paged_functions(game, a.page_code) if a.page_code else []
     layout = layout_of(a)
     order, ordered = layout_link(layout) if layout else (None, [])
-    name = 'xi-on-anything' + tag
+    name = 'xi-on-anything' + tag + ('-paged' if paged else '')
     dol = link_dol(objs,
                    name, [thirdparty.archive('mbedtls')] + xiwl(jobs) +
                    XIWL_LIBS + LIBS,
                    link=XIWL_LINK + FASTSQRT_LINK + ordered,
-                   relocs=True)
+                   relocs=True,
+                   paged=paged,
+                   heap1_from=HEAP1_FROM)
     if order:
         import wii_layout  # pylint: disable=import-outside-toplevel
         n, found, want, lead, lead_bytes, start = wii_layout.placed(
@@ -1078,6 +1192,93 @@ def be_host(a):
           f'run: {sh}')
 
 
+def be_game(a):
+    """host64 with the Wii's native game parts, away from the console: the
+    translation be-host runs, plus FFXI_MCBFAST, FFXI_ACTFAST and the rest,
+    each off until its variable asks for it. No pager, no GX: game_parts.c
+    stands in. --native builds it for this computer, which needs no emulator
+    and is far faster, but is little-endian."""
+    if a.native:
+        cc, qemu = host_cc(), None
+        base = [
+            '-O2', '-g1', '-std=gnu11', '-fno-strict-aliasing', '-D_GNU_SOURCE',
+            '-DRT_GUEST_WINDOW', '-ffp-contract=off', '-fPIE',
+            '-DXI_WII_TRANSLATION', '-DXI_WII_HOST_TEST'
+        ] + inc('runtime', 'runtime/portable', 'runtime/portable/winapi',
+                'generated', 'third_party/stb', 'third_party/sdl3/include')
+        link, groups = [], ['native-game', 'native-all', 'native-ffxi']
+    else:
+        cc, qemu = be_tools('be-game')
+        ar = shutil.which(
+            os.environ.get('XI_PPC_LINUX_AR', 'powerpc-linux-gnu-ar'))
+        if not ar:
+            raise SystemExit('be-game needs powerpc-linux-gnu-ar '
+                             '(XI_PPC_LINUX_AR)')
+        os.environ['XI_AR'], base = ar, be_flags()
+        link = ['-static', '-Wl,-Ttext-segment=0x60000000']
+        groups = ['be-game', 'be-boot-all', 'be-host-ffxi']
+    os.environ['XI_CC'] = cc
+    os.environ['XI_TP_DIR'] = str(
+        OUT / ('native-third_party' if a.native else 'be-third_party'))
+    import build_posix as bp  # pylint: disable=import-outside-toplevel
+    import thirdparty  # pylint: disable=import-outside-toplevel
+    gen_all = bp.generated(GEN_ALL.split('/')[1])
+    gen_ffxi = bp.generated(GEN_FFXI.split('/')[1])
+    if not gen_all or not gen_ffxi:
+        raise SystemExit('no Wii translation in generated/: run '
+                         'tools/build_wii.py host first')
+    thirdparty.build('mbedtls')
+    jobs = jobs_of(a)
+    skip = set(bp.GFX_SOURCES) | {'host/discord.c'}
+    hosts = [s for s in bp.HOST_SOURCES if s not in skip] + [
+        'runtime/portable/gfx/gfx_null.c', f'{PLAT}/sdl_wii.c',
+        'runtime/portable/memsites.c', 'runtime/portable/codesets.c',
+        f'{TESTS}/game_aids.c',
+        f'{TESTS}/game_parts.c'
+    ] + [f'host/{f}.c' for f in ('actfast', 'fxdraw', 'fxfast', 'mapfast')]
+    # A section a function: the link leaves out what needs SDL's desktop
+    # calls and the add-on host.
+    objs = compile_many(bp.PORTABLE + hosts,
+                        groups[0],
+                        thirdparty.flags('mbedtls') +
+                        inc('runtime/portable/gfx', 'host', PLAT, TESTS) + [
+                            '-g', '-ffunction-sections', '-fdata-sections',
+                            '-DXI_WII_GAME_TEST'
+                        ],
+                        jobs,
+                        cc=(cc, base))
+    # XI_GEN_CFLAGS=-finstrument-functions: the client for FFXI_CODE_SETS
+    # (runtime/portable/codesets.c), beside the ordinary one.
+    extra = shlex.split(os.environ.get('XI_GEN_CFLAGS', ''))
+    sets = '-sets' if extra else ''
+    objs += compile_many(
+        gen_all,
+        groups[1] + sets,
+        ['-I' + str(ROOT / GEN_ALL), '-w', '-DXI_RD_ZERO'] + extra,
+        jobs,
+        cc=(cc, base))
+    objs += compile_many(gen_ffxi,
+                         groups[2] + sets,
+                         ['-I' + str(ROOT / GEN_FFXI), '-w'] + extra,
+                         jobs,
+                         cc=(cc, base))
+    out = OUT / 'be-game'
+    out.mkdir(parents=True, exist_ok=True)
+    exe = out / (('host64_native' if a.native else 'host64_ppc') + sets)
+    run([
+        cc, '-o', exe, '-Wl,--gc-sections',
+        '-Wl,--wrap=user32_set_fullscreen'
+    ] + link + objs +
+        [thirdparty.archive('mbedtls'), '-lm', '-lpthread'])
+    if qemu:
+        sh = out / 'host64_ppc.sh'
+        sh.write_text('#!/bin/sh\nexec ' + shlex.join([qemu, str(exe)]) +
+                      ' "$@"\n')
+        sh.chmod(0o755)
+        exe = sh
+    print(f'the client to run: {exe}')
+
+
 # --- tests on this computer --------------------------------------------------
 class Plat:
     """Where a test runs: this computer, or with --be qemu-ppc."""
@@ -1146,6 +1347,12 @@ def slots_test(a):
     c_test('slots-test', [f'{TESTS}/wii_swap_slots_test.c'])
 
 
+def code_stow_test(a):
+    """The rarely used code's move to the swap file, on good and bad cards."""
+    del a
+    c_test('code-stow-test', [f'{TESTS}/wii_code_stow_test.c'])
+
+
 def reuse_test(a):
     """The pager's reuse distances against a list and LRU pools."""
     del a
@@ -1181,6 +1388,11 @@ def ps2eng_test(a):
 def dispobj_test(a):
     """The PS2's object cap: the cap, the draw state, the nearest."""
     c_test('dispobj-test', [f'{TESTS}/dispobj_test.c'], ['host'], be=a.be)
+
+
+def zonetext_test(a):
+    """A zone's dialogue read by the message, and its weather folder."""
+    c_test('zonetext-test', [f'{TESTS}/zonetext_test.c'], ['host'], be=a.be)
 
 
 def resfree_test(a):
@@ -1454,6 +1666,31 @@ def gheap_test(a):
                   'same with discard on and off')
         for value in ['1'] if no_pager else ['unset', '0', 'invalid', '1']:
             run(runner + [exe, value])
+        # FFXI_WII_GHEAP_OFFPAGE, with discard off and on
+        for value in ['1'] if no_pager else ['0', '1']:
+            run(runner + [exe, value, 'offpage'])
+
+
+def loadshare_test(a):
+    """How soon a busy game thread lets a file-loading thread have the guest
+    lock. Linux only: the guest is flat from 0."""
+    del a
+    out = OUT / 'loadshare-test'
+    out.mkdir(parents=True, exist_ok=True)
+    base = ['-O2', '-std=gnu11', '-D_GNU_SOURCE', '-DFFXI_FLAT_GUEST'
+           ] + inc('runtime', 'runtime/portable', PLAT)
+    plat = out / 'plat_posix.o'
+    run([host_cc()] + base +
+        ['-c', 'runtime/portable/plat_posix.c', '-o', plat])
+    exe = out / 'loadshare'
+    run([host_cc()] + base +
+        ['-DFFXI_WII', '-ffunction-sections', '-Wl,--gc-sections'] + [
+            f'{TESTS}/wii_loadshare_test.c', 'runtime/portable/gwin.c',
+            'runtime/portable/gthread.c', 'runtime/portable/memsites.c',
+            str(plat), 'runtime/runtime.c', '-lpthread', '-o', exe
+        ])
+    for mode in ('0', '1', '2'):
+        run([exe, mode])
 
 
 def lookup_test(a):
@@ -1777,7 +2014,7 @@ def gxchars_test(a):
     device_test(a,
                 'gxchars-test', [
                     f'{TESTS}/wii_gxchars_test.c', 'host/gxchars_core.c',
-                    'host/gxchars.c'
+                    'host/gxchars.c', 'runtime/hookreg.c'
                 ],
                 stub=f'{TESTS}/gxchars_stub',
                 tail=6000)
@@ -1794,6 +2031,8 @@ def gxzone_test(a):
 def bench_args(a):
     if getattr(a, 'bench', None):
         return ['bench'] + list(a.bench)
+    if getattr(a, 'own', False):
+        return ['own']
     return ['zgx'] if getattr(a, 'zgx', False) else []
 
 
@@ -1863,20 +2102,33 @@ def gxworld_test(a):
 
 
 # --- native code against the game's own -------------------------------------
-# These copy translated functions out of generated/wii-all into the test's
-# build folder, never into the repository: they are your game's code.
+# These copy translated functions out of GEN_TEST into the test's build
+# folder, never into the repository: they are your game's code. That
+# translation is made without the cuts that leave registers and stack bytes
+# out (recomp/wii_abi.py), as the tests compare those too.
+GEN_TEST = 'generated/wii-plain'
 GUEST_FN_RE = re.compile(
     r'(?:^|\n)(void (f_[0-9a-f]+(?:_body)?)\(Guest\* g\)\n\{.*?\n\})', re.S)
 CALL_RE = re.compile(r'\b(f_[0-9a-f]+(?:_body)?)\(g\)')
 STORAGE_RE = re.compile(r'(?:const )?GuestFn (rt_(?:wrap|orig|hook)_(\w+))\b')
+# The unpacked game, for the tests that load its data.
+GAME_DLL = 'generated/FFXiMain.unpacked.dll'
+STAND_IN_RE = re.compile(
+    r'^(?:(?:STUB|STAND|RARE)\(|void f_)([0-9a-f]{8})'
+    r'(?:,|\)$|\(Guest \*g\)$)', re.M)
 
 
 @functools.lru_cache(maxsize=1)
 def guest_functions():
-    gen = ROOT / GEN_ALL
-    if not (gen / 'funcs.h').exists():
+    if not (ROOT / GEN_ALL / 'funcs.h').exists():
         raise SystemExit(f'no Wii translation in {GEN_ALL}: run '
                          'tools/build_wii.py host first')
+    gen = ROOT / GEN_TEST
+    # Two minutes the first time, and after a change to the translator.
+    run([
+        sys.executable, 'tools/wii_xlat_diff.py', '--make', gen,
+        'XI_RECOMP_ABI=0'
+    ])
     source = '\n'.join(p.read_text() for p in sorted(gen.glob('funcs_*.c')))
     return {name: text for text, name in GUEST_FN_RE.findall(source)}
 
@@ -1901,7 +2153,7 @@ def guest_unit(test, roots, stubs=(), wraps=(), table=None):
     a table of the functions and stubs by address. Returns (path, count).
     """
     functions = guest_functions()
-    table_c = (ROOT / GEN_ALL / 'table.c').read_text().splitlines()
+    table_c = (ROOT / GEN_TEST / 'table.c').read_text().splitlines()
     todo, sel, storage = list(roots), {}, []
     while todo:
         while todo:
@@ -1909,7 +2161,7 @@ def guest_unit(test, roots, stubs=(), wraps=(), table=None):
             if name in sel or name in stubs:
                 continue
             if name not in functions:
-                raise SystemExit(f'{test}: {name} is not in {GEN_ALL} (a '
+                raise SystemExit(f'{test}: {name} is not in {GEN_TEST} (a '
                                  'translation made without its wrap?)')
             sel[name] = functions[name]
             todo += CALL_RE.findall(functions[name])
@@ -1926,20 +2178,19 @@ def guest_unit(test, roots, stubs=(), wraps=(), table=None):
                 storage)) if n not in sel
         ]
     plain = sorted(n for n in sel if not n.endswith('_body'))
-    text = (f'/* written by tools/build_wii.py {test} from {GEN_ALL}: '
+    text = (f'/* written by tools/build_wii.py {test} from {GEN_TEST}: '
             'never commit it */\n#include "funcs.h"\n')
     if table == 'rt':
         text += '#include "runtime.h"\n' + ''.join(
             f'void {n}(Guest* g);\n' for n in stubs)
     text += '\n'.join(storage) + '\n' + '\n'.join(sel[n] for n in sorted(sel))
+    rows = sorted(plain + list(stubs))
     if table == 'rt':
-        rows = sorted(plain + list(stubs))
         text += '\nconst RtEntry rt_table[] = {\n'
         text += ''.join(f'    {{ 0x{n[2:]}u, {n} }},\n' for n in rows)
         text += f'}};\nconst unsigned rt_table_count = {len(rows)};\n'
     elif table:
         kind, array = table
-        rows = plain + list(stubs)
         text += (f'\nstruct {kind} {{ uint32_t a; GuestFn f; }};\n'
                  f'const struct {kind} {array}[] = {{\n')
         text += ''.join(f'    {{ 0x{n[2:]}u, {n} }},\n' for n in rows)
@@ -1948,6 +2199,23 @@ def guest_unit(test, roots, stubs=(), wraps=(), table=None):
     if table != 'rt' and 'rt_mat_mul(' in text:
         text += runtime_mat_mul()
     return write_unit(test, 'guest.c', text + '\n'), len(plain)
+
+
+def stand_ins(test_c):
+    """The translated functions a test's source defines itself, by name or
+    by its STUB, STAND and RARE macros."""
+    return tuple('f_' + a
+                 for a in STAND_IN_RE.findall((ROOT / test_c).read_text()))
+
+
+def game_dll(test):
+    """The unpacked game's path, or exits saying how to make it."""
+    dll = ROOT / GAME_DLL
+    if not dll.exists():
+        raise SystemExit(f'{test}: no {GAME_DLL}: run python3 '
+                         'tools/prepare.py --game "<FINAL FANTASY XI folder>" '
+                         'first')
+    return dll
 
 
 def runtime_mat_mul():
@@ -1965,8 +2233,8 @@ def translated(test, names, tail=''):
     functions = guest_functions()
     missing = [n for n in names if n not in functions]
     if missing:
-        raise SystemExit(f'{test}: not in {GEN_ALL}: ' + ', '.join(missing))
-    text = (f'/* copied from {GEN_ALL} by tools/build_wii.py {test}: never '
+        raise SystemExit(f'{test}: not in {GEN_TEST}: ' + ', '.join(missing))
+    text = (f'/* copied from {GEN_TEST} by tools/build_wii.py {test}: never '
             'commit it */\n#include "funcs.h"\n\n' +
             '\n'.join(functions[n] for n in names) + '\n' + tail)
     return write_unit(test, 'translated.c', text)
@@ -1980,7 +2248,32 @@ def guest_flags(p, extra=(), window=True):
         '-O2', '-std=gnu11', '-ffp-contract=off', '-fno-strict-aliasing',
         '-D_GNU_SOURCE', '-DXI_WII_TRANSLATION'
     ] + (['-DRT_GUEST_WINDOW'] if window else
-         []) + HOST_TEST + list(extra) + inc(GEN_ALL, *TEST_INC) + p.arch
+         []) + HOST_TEST + list(extra) + inc(GEN_TEST, *TEST_INC) + p.arch
+
+
+def module_exe(p, test, unit, srcs, extra=(), fused=()):
+    """A module and its test, linked with the translated functions in unit.
+
+    extra: flags for all of it. fused: sources built as the console builds
+    them, with multiplies and adds contracted.
+    """
+    group = f'{test}-{p.name}'
+    out = OUT / group
+    out.mkdir(parents=True, exist_ok=True)
+    base = guest_flags(p, extra)
+    objs = compile_many([unit],
+                        group + '-guest',
+                        cc=(p.cc, base + ['-w']),
+                        quiet=True)
+    objs += compile_many(srcs, group, cc=(p.cc, base + WARN), quiet=True)
+    objs += compile_many(fused,
+                         group + '-fused',
+                         ['-ffp-contract=fast'] + ([] if p.be else x86_fma()),
+                         cc=(p.cc, base + WARN),
+                         quiet=True)
+    exe = out / test.replace('-', '_')
+    run([p.cc] + p.link + ['-o', exe] + objs + ['-lm'])
+    return exe
 
 
 def x86_fma():
@@ -2314,6 +2607,201 @@ def calclight_test(a):
              timeout=7200), f'calclight-test ({p.name})')
 
 
+def heap_spill_test(a):
+    """A full Data heap's blocks in the Elem and Extend heaps, with the game's
+    own block makers and free."""
+    p = Plat(a, 'heap-spill-test')
+    unit, _ = guest_unit('heap-spill-test', ('f_10028de0', 'f_100288b0'),
+                         ('f_100180f0',), ('mcb_upper', 'mcb_lower'))
+    out = OUT / f'heap-spill-test-{p.name}'
+    out.mkdir(parents=True, exist_ok=True)
+    base = guest_flags(p)
+    objs = compile_many([unit],
+                        f'heap-spill-test-{p.name}-guest',
+                        cc=(p.cc, base + ['-w']),
+                        quiet=True)
+    objs += compile_many([f'{TESTS}/wii_heap_spill_test.c',
+                          'runtime/hookreg.c'],
+                         f'heap-spill-test-{p.name}',
+                         cc=(p.cc, base + WARN),
+                         quiet=True)
+    exe = out / 'heap_spill_test'
+    run([p.cc] + p.link + ['-o', exe] + objs + ['-lm'])
+    show(p.go(exe, [], timeout=600), f'heap-spill-test ({p.name})')
+
+
+MCBFAST_ROOTS = ('f_100285c0', 'f_100285e0', 'f_10028600', 'f_10028620',
+                 'f_10028640', 'f_100289b0', 'f_10028a40', 'f_10028a60',
+                 'f_10028a80', 'f_10028c60', 'f_10028c80', 'f_10028f60',
+                 'f_10071c10', 'f_10071ca0', 'f_10071cd0', 'f_10072240',
+                 'f_100722d0', 'f_100723d0', 'f_10073240', 'f_10073ed0',
+                 'f_10074120')
+MCBFAST_WRAPS = ('mcb_upper', 'mcb_lower', 'mcb_free', 'mcb_free_mem',
+                 'mcb_init', 'mcb_max', 'res_link', 'res_unlink', 'res_prev',
+                 'res_set_next', 'res_find', 'res_next', 'res_under')
+
+
+def mcbfast_test(a):
+    """The block heaps and resource lists natively: mcbfast.inc and
+    resfast.inc against the translation's own over a made-up town."""
+    p = Plat(a, 'mcbfast-test')
+    src = f'{TESTS}/wii_mcbfast_test.c'
+    unit, n = guest_unit('mcbfast-test', MCBFAST_ROOTS, stand_ins(src),
+                         MCBFAST_WRAPS)
+    exe = module_exe(p, 'mcbfast-test', unit, [src, 'runtime/hookreg.c'])
+    print(f'mcbfast-test ({p.name}): {n} of the translation\'s functions',
+          flush=True)
+    args = [] if a.pages is None else ['pages'
+                                      ] + [Path(f).resolve() for f in a.pages]
+    show(p.go(exe, args, timeout=7200), f'mcbfast-test ({p.name})')
+
+
+PS2LOAD_ROOTS = ('f_10028de0', 'f_100288b0', 'f_100284c0', 'f_100285c0',
+                 'f_100285e0', 'f_10028600', 'f_10028620', 'f_10028640',
+                 'f_100749b0', 'f_10074a40', 'f_10074e10', 'f_10074540',
+                 'f_10072880', 'f_10072840', 'f_10072860', 'f_10070dd0',
+                 'f_10070e20', 'f_10070f90', 'f_10072ef0', 'f_10070f00',
+                 'f_10072fc0', 'f_10072de0', 'f_10073b90', 'f_10070e70',
+                 'f_10073930', 'f_100291a0', 'f_100d1140', 'f_100d1190',
+                 'f_100d3e40', 'f_100d3f60', 'f_100d0bc0', 'f_100d4150',
+                 'f_1001b5e0', 'f_10082920', 'f_100812b0', 'f_10081300',
+                 'f_10085aa0', 'f_10085b00', 'f_1003b380', 'f_1003b390',
+                 'f_1003b3a0', 'f_10071bd0', 'f_10071c10', 'f_10071c40',
+                 'f_10071bc0', 'f_10072000', 'f_10001370', 'f_10028660',
+                 'f_10028740', 'f_100743e0', 'f_100117d0', 'f_100117c0',
+                 'f_10042450', 'f_10071ca0', 'f_10071cd0')
+PS2LOAD_STUBS = ('f_1030f9fb', 'f_1030f9f0', 'f_10017b30', 'f_10017b40',
+                 'f_100180f0', 'f_10084e70', 'f_100cf490', 'f_10048030',
+                 'f_101c2f20', 'f_101c2e30', 'f_101c2a30', 'f_101c2d70',
+                 'f_101c2e50', 'f_101c2aa0')
+PS2LOAD_WRAPS = ('mcb_upper', 'mcb_lower', 'load_new', 'load_end', 'res_ask',
+                 'res_wait', 'res_sync', 'res_sync2', 'res_hold', 'mcb_make',
+                 'res_evict')
+
+
+def ps2load_test(a):
+    """The PS2's way of loading files: ps2load.inc with the game's own load
+    tasks and cache."""
+    p = Plat(a, 'ps2load-test')
+    unit, n = guest_unit('ps2load-test', PS2LOAD_ROOTS, PS2LOAD_STUBS,
+                         PS2LOAD_WRAPS, ('ps2load_fn', 'g_ps2load_fns'))
+    exe = module_exe(p, 'ps2load-test', unit,
+                     [f'{TESTS}/wii_ps2load_test.c', 'runtime/hookreg.c'])
+    print(f'ps2load-test ({p.name}): {n} of the translation\'s functions',
+          flush=True)
+    show(p.go(exe, [game_dll('ps2load-test')], timeout=7200),
+         f'ps2load-test ({p.name})')
+
+
+MAPFAST_ROOTS = ('f_10167ae0', 'f_10168270', 'f_10168a00', 'f_101690c0',
+                 'f_10169900', 'f_1017afe0', 'f_101802e0')
+MAPFAST_WRAPS = ('map_box', 'map_tree', 'map_ray', 'map_ray_face',
+                 'map_ray_state', 'map_ray_near', 'map_ray_ground')
+
+
+def mapfast_test(a):
+    """The map's box and line tests natively: mapfast.c against the
+    translation's own, its dry check and mutations that must be caught."""
+    p = Plat(a, 'mapfast-test')
+    src = f'{TESTS}/wii_mapfast_test.c'
+    unit, n = guest_unit('mapfast-test', MAPFAST_ROOTS, stand_ins(src),
+                         MAPFAST_WRAPS)
+    exe = module_exe(p,
+                     'mapfast-test',
+                     unit, [src, 'runtime/hookreg.c'], ['-DMAPFAST_MUTATE'],
+                     fused=['host/mapfast.c'])
+    cases = a.cases or (3000 if p.be else 20000)
+    print(
+        f'mapfast-test ({p.name}): {n} of the translation\'s functions, '
+        f'{cases} cases',
+        flush=True)
+    show(p.go(exe, [cases], timeout=7200), f'mapfast-test ({p.name})')
+
+
+ACTFAST_ROOTS = ('f_10086df0', 'f_10095710', 'f_10096450', 'f_100e8780',
+                 'f_100e8870', 'f_100ec080', 'f_100ec0d0', 'f_100ec130',
+                 'f_100ec210', 'f_100ec2a0', 'f_1021a3f0', 'f_1021cf60',
+                 'f_1021e2e0', 'f_102448f0')
+
+
+def actfast_test(a):
+    """The scans over actors and items and the ADPCM decoder natively:
+    actfast.c against the translation's own."""
+    p = Plat(a, 'actfast-test')
+    src = f'{TESTS}/wii_actfast_test.c'
+    unit, n = guest_unit('actfast-test', ACTFAST_ROOTS, stand_ins(src),
+                         ('act_adpcm', 'act_find', 'act_items'))
+    exe = module_exe(p, 'actfast-test', unit,
+                     [src, 'host/actfast.c', 'runtime/hookreg.c'])
+    print(f'actfast-test ({p.name}): {n} of the translation\'s functions',
+          flush=True)
+    show(p.go(exe, ['quick'] if p.be else [], timeout=7200),
+         f'actfast-test ({p.name})')
+
+
+# The interpreter, its movers and ring, and the element's own methods.
+FXFAST_ROOTS = ('f_10054030', 'f_10045850', 'f_100458f0', 'f_100459c0',
+                'f_1003d450', 'f_100448d0', 'f_10045b10', 'f_10036890',
+                'f_100368a0', 'f_100368b0', 'f_10040f30')
+FXFAST_WRAPS = ('fx_sysidle', 'fx_idle', 'fx_exec', 'fx_elem_idle', 'fx_move',
+                'fx_move_vu', 'fx_move_vum', 'fx_ring')
+# The DLL's tables of functions called through a pointer: the math object's
+# methods, and the C library's cases of sin and the like.
+FXFAST_TABLES = ((0x1032a368, 0x1032a430), (0x103cde6c, 0x103cdef0))
+
+
+def fxfast_test(a):
+    """The effects' interpreter natively: fxfast.c against the translation's
+    own, then its dry check."""
+    import mods  # pylint: disable=import-outside-toplevel
+    p = Plat(a, 'fxfast-test')
+    src = f'{TESTS}/wii_fxfast_test.c'
+    dll = game_dll('fxfast-test')
+    image, functions = mods.Image(str(dll)), guest_functions()
+    named = [
+        f'f_{image.u32(at):08x}' for start, end in FXFAST_TABLES
+        for at in range(start, end, 4)
+    ]
+    unit, n = guest_unit('fxfast-test',
+                         FXFAST_ROOTS + tuple(f for f in named
+                                              if f in functions),
+                         stand_ins(src), FXFAST_WRAPS, ('FxFn', 'fx_fns'))
+    exe = module_exe(p, 'fxfast-test', unit,
+                     [src, 'host/fxfast.c', 'runtime/hookreg.c'])
+    cases = a.cases or (2000 if p.be else 20000)
+    print(
+        f'fxfast-test ({p.name}): {n} of the translation\'s functions, '
+        f'{cases} cases a function',
+        flush=True)
+    show(p.go(exe, [dll, cases], timeout=7200), f'fxfast-test ({p.name})')
+
+
+# The list's walk, then the draws and helpers it reaches through pointers.
+FXDRAW_ROOTS = ('f_10055330', 'f_100552b0', 'f_100553b0', 'f_10045e80',
+                'f_1003e940', 'f_100409b0', 'f_10056210', 'f_100470f0',
+                'f_100368c0', 'f_1006ca50', 'f_1006d080', 'f_1006e520',
+                'f_1006ceb0', 'f_1006d530', 'f_1006e560', 'f_1006ca60',
+                'f_102f243b', 'f_1003f6b0')
+
+
+def fxdraw_test(a):
+    """The walk of the effects' list natively: fxdraw.c against the
+    translation's own on a recording device."""
+    p = Plat(a, 'fxdraw-test')
+    src = f'{TESTS}/wii_fxdraw_test.c'
+    dll = game_dll('fxdraw-test')
+    unit, n = guest_unit('fxdraw-test', FXDRAW_ROOTS, stand_ins(src),
+                         ('fx_anm_blend', 'fx_list'), ('FxFn', 'fxd_fns'))
+    exe = module_exe(p, 'fxdraw-test', unit,
+                     [src, 'host/fxdraw.c', 'runtime/hookreg.c'])
+    cases = a.cases or (1500 if p.be else 20000)
+    print(
+        f'fxdraw-test ({p.name}): {n} of the translation\'s functions, '
+        f'{cases} cases',
+        flush=True)
+    show(p.go(exe, [dll, cases], timeout=7200), f'fxdraw-test ({p.name})')
+
+
 # _ftol's body and the functions the ground shadow's walk reaches that the
 # test does not stand in for.
 FTOL = 'f_1031326c'
@@ -2414,7 +2902,7 @@ def ui_runner(p, out, clear, args=()):
 def uipkt_build(p, test, out):
     """uipkt-test's programs: the plain one and a mutation build."""
     unit, n = guest_unit(test, UIPKT_ROOTS, UIPKT_STUBS, UIPKT_WRAPS, 'rt')
-    base = runtime_test_flags(p, ['-ffp-contract=off'] + inc(GEN_ALL))
+    base = runtime_test_flags(p, ['-ffp-contract=off'] + inc(GEN_TEST))
     objs = compile_many(runtime_sources('runtime/portable/winapi/d3d8.c',
                                         'runtime/portable/gfx/gfx_null.c'),
                         f'{test}-{p.name}-rt',
@@ -2538,7 +3026,7 @@ def nui_build(a, out):
     p = x.p
     unit, n = guest_unit('nui-test', UIPKT_ROOTS, UIPKT_STUBS, UIPKT_WRAPS,
                          'rt')
-    base = runtime_test_flags(p, ['-ffp-contract=off'] + inc(GEN_ALL))
+    base = runtime_test_flags(p, ['-ffp-contract=off'] + inc(GEN_TEST))
     wii = ['-DFFXI_WII', '-I' + str(XIWL_DIR), '-DWL_HITCLOCK_NONE']
     objs = compile_many(runtime_sources(),
                         'nui-test-host-rt',
@@ -3145,7 +3633,7 @@ def by_kind(pairs, opt, jobs, text_total):
 def codesplit(a):
     """The translation's codesize objects linked as the game could run
     them: the hot list's functions resident, every other one in the paged
-    code region at 0x20000000. A link test: the runtime's symbols are left
+    code region at CODE_REGION. A link test: the runtime's symbols are left
     unresolved."""
     tc.require()
     hot = set()
@@ -3192,7 +3680,7 @@ def codesplit(a):
     rsp = out / 'link.rsp'
     rsp.write_text(''.join(f'"{o}"\n' for o in objs))
     run([tc.tool('gcc'), '-g0'] + MACHDEP + [
-        '-Wl,--section-start=xicode=0x20000000',
+        f'-Wl,--section-start=xicode={CODE_REGION:#x}',
         '-Wl,--unresolved-symbols=ignore-all', '-Wl,--no-gc-sections',
         '-Wl,-Map,' + str(out / 'codesplit.map'), '@' + str(rsp), '-L' +
         str(tc.LIBOGC / 'lib/wii'), '-logc', '-lm', '-o', full
@@ -3624,7 +4112,8 @@ DEVKITPPC = {
 # memory mapped low, below the 4 GB macOS keeps empty.
 LINUX = {
     'audio-test', 'd3d8ui-test', 'uipkt-test', 'nui-test', 'gxworld-test',
-    'gheap-test', 'xiwl-test', 'gxchars-test', 'gxzone-test', 'gxzone3-test',
+    'gheap-test', 'loadshare-test',
+    'xiwl-test', 'gxchars-test', 'gxzone-test', 'gxzone3-test',
     'gxzone4-test', 'gxcpkt-test', 'gxzone4raw-test', 'gxcharslist-test',
     'kzpose-test', 'kzposefast-test'
 }
@@ -3683,6 +4172,12 @@ def programs(sub):
                    help='an order file for .text '
                    '(tools/wii_layout.py), or none; default XI_WII_LAYOUT, '
                    f'else {DEFAULT_LAYOUT}')
+    p.add_argument('--page-code',
+                   metavar='FILE',
+                   help='keep only the game functions FILE names in memory; '
+                   'the rest goes to the swap file at start-up and is read '
+                   'back when called (build/wii/xi-on-anything-paged.dol). '
+                   'tools/wii_hotset.py --keep writes FILE')
     add(
         sub, 'plat-test', plat_test, 'the platform layer\'s self-test, '
         'build/wii/plat_test.dol: one PASS or FAIL line a check')
@@ -3718,6 +4213,10 @@ def programs(sub):
         doc(be_host) + ' Run it by '
         'build/wii/be-host/host64_ppc.sh.',
         jobs=True)
+    p = add(sub, 'be-game', be_game, doc(be_game), jobs=True)
+    p.add_argument('--native',
+                   action='store_true',
+                   help='for this computer, build/wii/be-game/host64_native')
     p = add(sub, 'toolchain-check', toolchain_check, doc(toolchain_check))
     p.add_argument('--root', help='the devkitPro root to check')
     p.add_argument('--show',
@@ -3767,19 +4266,24 @@ def running(sub):
                    help='leave sd:/xi/wii.reg as it is')
 
 
-SIMPLE_TESTS = (('slots-test', slots_test), ('reuse-test', reuse_test),
+SIMPLE_TESTS = (('slots-test', slots_test), ('code-stow-test',
+                                              code_stow_test),
+                ('reuse-test', reuse_test),
                 ('logbehind-test', logbehind_test), ('clean-test', clean_test),
                 ('datfree-test', datfree_test), ('ps2eng-test', ps2eng_test),
                 ('receiver-test', receiver_test), ('nettools-test',
                  nettools_test), ('dvm-test', dvm_test), ('be-test', be_test))
 BE_TESTS = (('dispobj-test', dispobj_test), ('resfree-test', resfree_test),
+            ('zonetext-test', zonetext_test),
             ('ticks-test', ticks_test), ('launcher-test', launcher_test),
             ('net-ring-test', net_ring_test), ('levers-test', levers_test),
-            ('pad-test', pad_test), ('gheap-test', gheap_test), ('lookup-test',
+            ('pad-test', pad_test), ('gheap-test', gheap_test),
+            ('loadshare-test', loadshare_test), ('lookup-test',
                                                                  lookup_test),
             ('d3d8ui-test', d3d8ui_test), ('audio-test', audio_test),
             ('gxworld-test', gxworld_test), ('ftol-test', ftol_test),
-            ('uipkt-test', uipkt_test), ('smalls-test', smalls_test))
+            ('uipkt-test', uipkt_test), ('smalls-test', smalls_test),
+            ('actfast-test', actfast_test))
 DEVICE_TESTS = (('gxchars-test', gxchars_test), ('gxzone-test', gxzone_test),
                 ('gxcpkt-test', gxcpkt_test),
                 ('gxzone4raw-test', gxzone4raw_test), ('gxcharslist-test',
@@ -3843,11 +4347,26 @@ def native_tests(sub):
                    type=int,
                    help='cases (default 4000; 600 with '
                    '--be)')
+    add(sub, 'heap-spill-test', heap_spill_test, doc(heap_spill_test), be=True)
     p = add(sub, 'calclight-test', calclight_test, doc(calclight_test), be=True)
     p.add_argument('--cases',
                    type=int,
                    help='cases (default 20000; 3000 '
                    'with --be)')
+    add(sub, 'ps2load-test', ps2load_test, doc(ps2load_test), be=True)
+    p = add(sub, 'mcbfast-test', mcbfast_test, doc(mcbfast_test), be=True)
+    p.add_argument('--pages',
+                   nargs='*',
+                   metavar='DAT',
+                   help='count the guest pages each call touches, on made-up '
+                   'files or these of the game\'s')
+    for name, fn, many, few in (('mapfast-test', mapfast_test, 20000, 3000),
+                                ('fxfast-test', fxfast_test, 20000, 2000),
+                                ('fxdraw-test', fxdraw_test, 20000, 1500)):
+        p = add(sub, name, fn, doc(fn), be=True)
+        p.add_argument('--cases',
+                       type=int,
+                       help=f'cases (default {many}; {few} with --be)')
     p = add(sub, 'nui-test', nui_test, doc(nui_test), jobs=True)
     p.add_argument('--quick', action='store_true')
     p = add(sub, 'gxshadow-test', gxshadow_test, doc(gxshadow_test), be=True)
@@ -3881,6 +4400,10 @@ def test_targets(sub):
         '--zgx',
         action='store_true',
         help='only the zone natively into GX and its mutations')
+    sub.choices['gxzone4-test'].add_argument(
+        '--own',
+        action='store_true',
+        help="only the town's own light (host/zgx_own.h)")
     p = add(sub, 'update-test', update_test, doc(update_test), be=True)
     p.add_argument('--live',
                    action='store_true',
