@@ -947,6 +947,55 @@ TEST unknown_size_stops_the_feed(void) {
     PASS();
 }
 
+// a display list's commands are checked where its call stands: a primitive that breaks a rule inside one is found,
+// and the commands after the call are read in step
+static const uint8_t *g_list;
+static uint32_t g_list_bytes;
+static const uint8_t *test_list(uint32_t address, uint32_t bytes) {
+    return address == 0x10000000u && bytes == g_list_bytes ? g_list : NULL;
+}
+TEST lists_followed(void) {
+    static uint8_t list[64];
+    St s = base();
+    uint32_t i;
+
+    s.vcd_lo = 1u | 3u << 9; // (p_mtxidx_only's vertex)
+    s.vcd_hi = 0;
+    s.xf_in = 0;
+    s.xf_texgen0 = 1u << 2;
+    s.array0 = true;
+    s.array0_base = 0x200000;
+    s.array0_stride = 12;
+    s.vertex_bytes = 3;
+    for (i = 0; i < 2u; i++) {
+        uint32_t at;
+
+        g_n = 0;
+        state(&s);
+        at = g_n;
+        draw(&s);
+        g_list_bytes = g_n - at;
+        ASSERT(g_list_bytes <= sizeof list);
+        memcpy(list, g_b + at, g_list_bytes);
+        g_n = at;
+        put8(0x40);
+        put32(0x10000000u);
+        put32(g_list_bytes);
+        bp(0x40, s.zmode);
+        g_list = list;
+        wl_gx_rules_init(&g_r);
+        g_r.log = false;
+        g_r.list = i == 0 ? test_list : NULL;
+        ASSERT_EQ(g_n, wl_gx_rules_feed(&g_r, g_b, g_n, 0));
+        ASSERT(g_r.in_step);
+        ASSERT_EQ(i == 0 ? 1u : 0u, g_r.lists);
+        ASSERT_EQ(i, g_r.calls);
+        ASSERT_EQ(i == 0 ? 1u : 0u, g_r.primitives);
+        ASSERT_EQ(i == 0 ? 1u : 0u, g_r.count[WL_GXR_MTXIDX_ONLY]);
+    }
+    PASS();
+}
+
 // tmem-alias: another texture made where one was read is legal once the texture cache is invalidated between
 // (GX.pdf 8.7 p83), and the same texture read again is one image; a map larger than its region is counted, not a rule
 TEST tmem_alias_after_invalidation_and_region_short(void) {
@@ -982,6 +1031,7 @@ SUITE(gx_rules) {
     RUN_TEST(cut_across_feeds);
     RUN_TEST(bp_mask_applies_to_next_write);
     RUN_TEST(unknown_size_stops_the_feed);
+    RUN_TEST(lists_followed);
 }
 
 GREATEST_MAIN_DEFS();

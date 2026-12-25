@@ -487,6 +487,62 @@ TEST two_headers_of_one_texture_share_its_copy(void) {
     PASS();
 }
 
+// A long draw's scratch, larger than the arena: had from the heap while it has room, so that the draw is drawn and the
+// ten textures beside it are each made once. With no room there the draw is lost, and still no texture goes for it.
+static uint32_t g_heap_room;
+static uint32_t heap_room(void) {
+    return g_heap_room;
+}
+
+static void room_quad(int i, const WlD3d8Image *im, int x, int y);
+
+TEST a_long_draws_scratch_spares_the_textures(void) {
+    int k, frame, i;
+
+    for (k = 0; k < 2; k++) {
+        WlD3d8MemoryStats ms;
+        WlD3d8DrawStats d;
+
+        g_heap_room = k == 0 ? 64u << 20 : 0u;
+        wl_d3d8_set_texevict(true, 64);
+        wl_d3d8_set_texevict_room(heap_room, 1024);
+        begin(256u << 10);
+        wl_d3d8_set_fvf(g_dev, FVF_RHW);
+        wl_d3d8_set_render_state(g_dev, WL_D3D8_RS_CULLMODE, 0);
+        for (frame = 0; frame < 3; frame++) {
+            wl_d3d8_clear(g_dev, 0, NULL, 0xF1u, 0xFF000000u, 1.0f, 0);
+            for (i = 0; i < 10; i++) {
+                WlD3d8Image im;
+
+                solid_texture(i, &im);
+                room_quad(i, &im, 10 + 50 * i, 10);
+            }
+            strip_band();
+            wl_d3d8_set_texture(g_dev, 0, NULL);
+            wl_d3d8_set_texture_stage_state(g_dev, 0, WL_D3D8_TSS_COLOROP, 2);
+            wl_d3d8_set_texture_stage_state(g_dev, 0, WL_D3D8_TSS_COLORARG1, 0);
+            wl_d3d8_draw_vertices_up(g_dev, 6, 2u * STRIP_PAIRS, VB, 28);
+            wl_d3d8_set_texture_stage_state(g_dev, 0, WL_D3D8_TSS_COLOROP, 4);
+            wl_d3d8_set_texture_stage_state(g_dev, 0, WL_D3D8_TSS_COLORARG1, 2);
+            present();
+            for (i = 0; i < 10; i++) {
+                ASSERT_PX(30 + 50 * i, 30, quad_color(i));
+            }
+            ASSERT_PX(320, 230, k == 0 ? 0x00FF00u : 0x000000u);
+        }
+        wl_d3d8_memory_stats(g_dev, &ms);
+        wl_d3d8_draw_stats(g_dev, &d);
+        ASSERT_EQ(0u, ms.evicted);
+        ASSERT_EQ(10u, d.textures_made);
+        ASSERT_EQ(k == 0, d.scratch_heap != 0u);
+        ASSERT_EQ(k == 0, ms.failed == 0u);
+        end();
+    }
+    wl_d3d8_set_texevict_room(NULL, 0);
+    wl_d3d8_set_texevict(false, 0);
+    PASS();
+}
+
 // evictroom: ten 16 KB copies fill the arena's bottom, then a frame draws the odd ones and a 64 KB texture. The least
 // recently used first (the switch d3d8evictroomold) gives back the five even ones, each a hole of its own, then odd
 // ones the frame drew until a hole is large enough; the default gives back the few around one place that make it.
@@ -547,6 +603,69 @@ static uint32_t room_frames(bool old, bool *right) {
     wl_d3d8_set_evictroom_old(false);
     end();
     return ms.evicted;
+}
+
+// A texture no textures' going can make room for: one larger than the arena (`side` 256), or one larger than what lies on
+// either side of a piece that stays (128). The six small copies drawn with it are kept, not all given back in vain.
+static uint32_t vain_frames(uint32_t arena, uint32_t side, uint32_t *made, uint32_t *failed, bool *right) {
+    WlD3d8MemoryStats ms;
+    WlD3d8DrawStats st;
+    WlD3d8Image big;
+    uint32_t k, log2 = side == 256u ? 8u : 7u;
+    void *stays = NULL;
+    int frame, i;
+
+    begin(arena);
+    wl_d3d8_set_render_state(g_dev, WL_D3D8_RS_CULLMODE, 0);
+    wl_d3d8_set_fvf(g_dev, FVF_RHW);
+    for (k = 0; k < side * side; k++) {
+        put32(ROOM_BIG_VA + 4u * k, 0xFF20C0E0u);
+    }
+    memset(&big, 0, sizeof big);
+    big.key = 0x9000u;
+    big.data_va = ROOM_BIG_VA;
+    big.format = 0x2u << 4 | 0x06u << 8 | 1u << 16 | log2 << 20 | log2 << 24;
+    *right = true;
+    for (frame = 0; frame < 4; frame++) {
+        WlD3d8Image im;
+
+        wl_d3d8_clear(g_dev, 0, NULL, 0xF1u, 0xFF000000u, 1.0f, 0);
+        for (i = 0; i < 6; i++) {
+            if (i == 3 && stays == NULL) {
+                stays = d3d8_mem_get(g_dev, 1024, false);
+            }
+            solid_texture(i, &im);
+            room_quad(i, &im, 10 + 50 * i, 10);
+        }
+        room_quad(10, &big, 10, 100);
+        present();
+        for (i = 0; i < 6; i++) {
+            *right = *right && near_rgb(px(30 + 50 * i, 30), quad_color(i));
+        }
+    }
+    wl_d3d8_memory_stats(g_dev, &ms);
+    wl_d3d8_draw_stats(g_dev, &st);
+    *made = st.textures_made;
+    *failed = ms.failed;
+    d3d8_mem_put(g_dev, stays);
+    end();
+    return ms.evicted;
+}
+
+TEST an_ask_nothing_can_make_room_for_gives_nothing_back(void) {
+    static const uint32_t arena[2] = {208u << 10, 134u << 10}, side[2] = {256u, 128u};
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        uint32_t made = 0, failed = 0;
+        bool right = false;
+
+        ASSERT_EQ(0u, vain_frames(arena[i], side[i], &made, &failed, &right));
+        ASSERT(right);
+        ASSERT_EQ(6u, made);
+        ASSERT(failed != 0u);
+    }
+    PASS();
 }
 
 TEST textures_given_back_where_they_make_room(void) {
@@ -821,6 +940,8 @@ SUITE(d3d8_memory_suite) {
     RUN_TEST(a_long_fan_and_list);
     RUN_TEST(two_headers_of_one_texture_share_its_copy);
     RUN_TEST(textures_given_back_where_they_make_room);
+    RUN_TEST(an_ask_nothing_can_make_room_for_gives_nothing_back);
+    RUN_TEST(a_long_draws_scratch_spares_the_textures);
     RUN_TEST(many_small_textures_each_made_once); // (xi texfirst S3)
     RUN_TEST(the_cache_size_switch); // (xi texfirst S3's switch back)
     RUN_TEST(the_reserve_at_a_present_spares_the_waits); // (xi texfirst S7a)

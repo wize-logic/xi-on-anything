@@ -1135,13 +1135,15 @@ void wl_d3d8_present(WlD3d8Device *dev) {
                  "frame %u: textures %u made, %u made again (%u within a frame), %u checked (%u KB), %u answered by "
                  "the watch, %u given back (%u the frame had drawn); arena %u KB used, largest free %u KB, %u asks "
                  "found no room; copies made again moved off an old copy's address %u, kept there %u; a copy found by "
-                 "another header %u; entries reused %u, given back for the reserve %u",
+                 "another header %u; entries reused %u, given back for the reserve %u; made in %u ms; scratch from the "
+                 "heap %u; drawn without for want of room %u",
                  (unsigned)dev->frame, (unsigned)d->textures_made, (unsigned)d->textures_remade,
                  (unsigned)d->textures_remade_in_frame, (unsigned)d->textures_checked, (unsigned)d->textures_checked_kb,
                  (unsigned)d->textures_watched, (unsigned)d->textures_evicted, (unsigned)ms.evicted_live,
                  (unsigned)(ms.used >> 10), (unsigned)(ms.largest_free >> 10), (unsigned)ms.failed,
                  (unsigned)ms.readdressed, (unsigned)ms.readdress_kept, (unsigned)d->textures_shared,
-                 (unsigned)d->textures_slot_reused, (unsigned)d->textures_reserved);
+                 (unsigned)d->textures_slot_reused, (unsigned)d->textures_reserved, (unsigned)(d->make_us / 1000u),
+                 (unsigned)d->scratch_heap, (unsigned)d->tex_no_room);
         d3d8_state_log(dev);
         waits_log(dev);
     }

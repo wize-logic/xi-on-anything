@@ -136,6 +136,10 @@ typedef struct WlGxDirectLayout {
     // texcoords_generated or texcoords_projected. The GC Graphics Programmer's Guide's texgen from the normal by a
     // per-vertex texture matrix (GXSetVtxDesc's GX_VA_TEXnMTXIDX, GXSetTexCoordGen2's normalize and post-matrix).
     uint8_t texcoords_normal_sphere;
+    // (xi shine) of texcoords_normal_sphere, bit n: not a sphere map's but (s, t) = m (n, 1) as it is, m the 2x4 matrix of
+    // the row the vertex's second byte names, which the caller's list loads (wl_gx_direct_texture_matrix_array). The
+    // normal is then sent unlit too
+    uint8_t texcoords_normal_plain;
     // vcolit: of lit, bit n: lit channel n's material the vertex's colour n / 2 (GX_SRC_VTX: that colour sent, not in
     // colors_register), its light's sum (the ambient register and its lights, clamped) times the vertex's component,
     // as (m (i + (i >> 7))) >> 8 (GX.pdf Eq. 6-3); else the register's (white)
@@ -296,6 +300,8 @@ void wl_gx_direct_set_xf_flush_safe(bool on);
 // (gx_fifo_verify.h); the first differences and a count logged ("FIFOVERIFY"). The Wii's; the host takes and
 // ignores it (its FIFO is a model: host/gx_fifo_check_host.h).
 void wl_gx_direct_fifo_verify(uint32_t every);
+// The GX rules alone (gx_rules.h), with the display lists kept in use and followed: fifoverify draws without them.
+void wl_gx_direct_rules(bool on);
 // GX waited for after every primitive (`on`: the diagnostic switch "gxdrawsync", off by default): at
 // wl_gx_direct_primitive_end (and so wl_gx_direct_draw's end) a draw-sync token sent behind the primitive and
 // waited for, the processor doing nothing else (no wait work, the caller's lock kept: gx_wii.c's
@@ -330,6 +336,8 @@ void wl_gx_direct_load_counts(uint32_t *layouts, uint32_t *lightings);
 // emptied (the memory behind repeats every second frame). 32-byte aligned memory GX reads, written back first. Strides
 // below 256. Called between primitives, before the list whose loads read them.
 void wl_gx_direct_matrix_arrays(const void *pos, uint32_t pos_stride, const void *nrm, uint32_t nrm_stride);
+// (xi shine) and the texture matrices' (CP array 14: LOAD_INDX_C, 0x30): 2x4, rows, `stride` bytes apart
+void wl_gx_direct_texture_matrix_array(const void *tex, uint32_t stride);
 // (xi palskin) After a list that loaded position and normal matrices by index: every belief this layer keeps about the
 // transform unit's matrices dropped (wl_gx_direct_forget_matrices' position matrix, the palette's matrices and their
 // normal matrices, approxskin's sphere rows) and also the lighting's normal matrix (GX_PNMTX0's), which such a load may

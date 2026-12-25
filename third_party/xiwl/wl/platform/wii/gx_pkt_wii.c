@@ -19,6 +19,7 @@ void wl_pkt_call(const void *data, uint32_t bytes) {
     wgPipe->U8 = 0x40; // (GX_CallDispList's: the opcode, the list's physical address, its bytes)
     wgPipe->U32 = (uint32_t)(uintptr_t)data & 0x3FFFFFFFu;
     wgPipe->U32 = bytes;
+    wl_gx_wii_rules_list(data, bytes);
 #endif
     wl_gx_shadow_fifo(WL_GX_FIFO_STATE, 9u); // (the FIFO's model: the call's nine bytes; GX reads the list's by DMA)
 }

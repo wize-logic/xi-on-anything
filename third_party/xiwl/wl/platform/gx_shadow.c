@@ -919,9 +919,11 @@ uint32_t wl_gx_shadow_layout_vertex_bytes(const WlGxDirectLayout *layout) {
     uint32_t words[16] = {0}, bytes = 0, projected = bits(layout->texcoords_projected), n;
 
     words[WL_GX_DIRECT_ARRAY_POSITION] = 3;
-    words[WL_GX_DIRECT_ARRAY_NORMAL] = layout->lit && projected == 0 ? 3u : 0u;
+    const bool normal = layout->lit || layout->texcoords_normal_plain;
+
+    words[WL_GX_DIRECT_ARRAY_NORMAL] = normal && projected == 0 ? 3u : 0u;
     // (a lit layout's normal with projected coordinates: the first of the normal, binormal and tangent)
-    projected += layout->lit && projected != 0 ? 1u : 0u;
+    projected += normal && projected != 0 ? 1u : 0u;
     words[WL_GX_DIRECT_ARRAY_COLOR0] = layout->colors >= 1 && !(layout->colors_register & 1u) ? 1u : 0u;
     words[WL_GX_DIRECT_ARRAY_COLOR0 + 1] = layout->colors >= 2 && !(layout->colors_register & 2u) ? 1u : 0u;
     for (n = 0; n < 8; n++) {

@@ -31,6 +31,10 @@ bool wl_d3d8_zgx_view(WlD3d8Device *dev, float vp[4], uint32_t sc[4]) {
     return true;
 }
 
+static bool fxkeep_odd(const D3d8Texture *t) {
+    return t != NULL && (t->linear || t->x.kind != D3D8_KIND_2D);
+}
+
 unsigned wl_d3d8_zgx_make(WlD3d8Device *dev, const WlD3d8External *x, WlD3d8ZgxMat *m, bool market) {
     const D3d8Decl *decl = d3d8_decl_current(dev);
     const bool rhw = dev->vs != NULL ? dev->vs->rhw : (dev->fvf & D3D8_FVF_POSITION_MASK) == D3D8_FVF_XYZRHW;
@@ -117,8 +121,15 @@ unsigned wl_d3d8_zgx_make(WlD3d8Device *dev, const WlD3d8External *x, WlD3d8ZgxM
             return WL_D3D8_ZGX_COMBINE;
         }
     }
-    if ((comb.looked & ~1u) != 0u || (comb.textures[0] != NULL && (comb.textures[0]->linear || comb.textures[0]->x.kind != D3D8_KIND_2D ||
-                                                                   comb.textures[0]->gx_format == WL_GX_TEX_C8))) {
+    if (x->kept) {
+        // (xi fxkeep: two stages' textures, paletted ones too: the caller keeps their binds, wl_d3d8_fxkeep_binds)
+        if ((comb.looked & ~3u) != 0u || fxkeep_odd(comb.textures[0]) || fxkeep_odd(comb.textures[1])) {
+            return WL_D3D8_ZGX_TEXTURE;
+        }
+        m->tex1 = comb.textures[1];
+    } else if ((comb.looked & ~1u) != 0u ||
+               (comb.textures[0] != NULL && (comb.textures[0]->linear || comb.textures[0]->x.kind != D3D8_KIND_2D ||
+                                             comb.textures[0]->gx_format == WL_GX_TEX_C8))) {
         return WL_D3D8_ZGX_TEXTURE; // (one stage, a 2D texture neither linear nor paletted: the binds and the map's tag the caller's)
     }
     if (!d3d8_ff_cached(dev, &comb, decl, &ffd, &cd) || cd.count > D3D8_DL_WORDS) {
@@ -255,6 +266,75 @@ bool wl_d3d8_zgx_strip_record(WlD3d8Device *dev, uint32_t tag, const uint32_t *w
 
 void wl_d3d8_zgx_market_committed(WlD3d8Device *dev) {
     dev->lit_half_last = false;
+}
+
+// (xi ownlight) A zone draw's list with its light already in colour 0: position, colour and, with a texture, its set 0, under an
+// unlit recipe's tag. words: nine a vertex, packed in place. prim: Direct3D's 4 (a list) or 5 (a strip).
+static uint8_t zgx_own_words(uint32_t tag) {
+    if (tag == (0x80000006u | (6u << 12))) {
+        return 6;
+    }
+    return tag == (0x80000002u | (4u << 12)) ? 4 : 0;
+}
+
+static bool zgx_own_shape(WlD3d8Device *dev, uint32_t prim, uint32_t n, Prims *p) {
+    return (prim == 4u || prim == 5u) && prims_shape(dev, prim + 1u, n, p);
+}
+
+uint32_t wl_d3d8_zgx_own_room(WlD3d8Device *dev, uint32_t tag, uint32_t prim, uint32_t n) {
+    const uint8_t order = zgx_own_words(tag);
+    uint32_t chunks, refs;
+    Prims p;
+
+    if (!order || !zgx_own_shape(dev, prim, n, &p)) {
+        return 0;
+    }
+    chunks_of(&p, &chunks, &refs);
+    return wl_gx_direct_list_room(wl_gx_list_shape_of(0, &order, 1), order, chunks, refs);
+}
+
+bool wl_d3d8_zgx_own_record(WlD3d8Device *dev, uint32_t tag, uint32_t prim, uint32_t *words, uint32_t n, void *memory,
+                            uint32_t bytes, WlGxDirectList *out) {
+    const uint8_t order = zgx_own_words(tag);
+    WlGxListRec rec;
+    Prims p;
+
+    memset(out, 0, sizeof *out);
+    if (!order || !words || !zgx_own_shape(dev, prim, n, &p) || !wl_gx_list_rec_begin(&rec, memory, bytes)) {
+        return false;
+    }
+    // (packed from the front: a vertex's words are read before any is written over)
+    for (uint32_t i = 0; i < p.n; i++) {
+        const uint32_t *v = words + (size_t)i * 9u;
+        uint32_t *w = words + (size_t)i * order;
+        const uint32_t color = v[6], u = v[7], t = v[8];
+
+        w[0] = v[0], w[1] = v[1], w[2] = v[2];
+        w[3] = color;
+        if (order == 6) {
+            w[4] = u, w[5] = t;
+        }
+    }
+    for (uint32_t from = 0;;) {
+        const uint32_t take = p.n - from < EMIT_CHUNK ? p.n - from : EMIT_CHUNK;
+        const WlGxDirectGather gather = {words + (size_t)from * order, order, order};
+
+        wl_gx_list_rec_primitive(&rec, p.gx, take);
+        wl_gx_list_rec_gather(&rec, &order, 1, NULL, 0, take, &gather, 1);
+        wl_gx_list_rec_close(&rec);
+        if (from + take == p.n) {
+            break;
+        }
+        from += take - (p.list ? 0u : 2u);
+    }
+    const uint32_t written = wl_gx_list_rec_end(&rec);
+    if (!written) {
+        return false;
+    }
+    wl_gpu_buffer_commit_nosync(memory, written);
+    *out = (WlGxDirectList){.data = memory, .bytes = written, .primitives = rec.primitives,
+                            .vertices = rec.vertices, .shape = wl_gx_list_shape_of(0, &order, 1), .tag = tag};
+    return true;
 }
 
 // (zonegx 2) a light set made alone: the light step of wl_d3d8_zgx_make (begin's step with no vertices, then d3d8_ff_known with the
@@ -507,6 +587,81 @@ void wl_d3d8_zgx_counts(WlD3d8Device *dev, uint32_t draws, uint32_t vertices) {
     dev->dstats.ext_indices += vertices;
     dev->dstats.vbc_refs += vertices;
     dev->dstats.xf_draws += draws;
+}
+
+// (xi fxkeep) what an unlit draw's kept state needs of the device beside its material (wl_d3d8_zgx_make's, just made): the fog's
+// distances, density and colour, the z bias
+void wl_d3d8_fxkeep_state(const WlD3d8Device *dev, float fog[3], uint32_t *color, uint32_t *zbias) {
+    memcpy(fog + 0, &dev->rs[WL_D3D8_RS_FOGSTART], 4);
+    memcpy(fog + 1, &dev->rs[WL_D3D8_RS_FOGEND], 4);
+    memcpy(fog + 2, &dev->rs[WL_D3D8_RS_FOGDENSITY], 4);
+    *color = dev->rs[WL_D3D8_RS_FOGCOLOR];
+    *zbias = dev->rs[WL_D3D8_RS_ZBIAS];
+}
+
+// (xi fxkeep) the binds of the material's textures as the combine makes them, each stage's states and sampler read once. false:
+// one that cannot be kept
+bool wl_d3d8_fxkeep_binds(WlD3d8Device *dev, const WlD3d8ZgxMat *m, WlD3d8FxBinds *out) {
+    memset(out, 0, sizeof *out);
+    for (uint32_t s = 0; s < 2u; s++) {
+        D3d8Texture *t = (D3d8Texture *)(s == 0u ? m->tex0 : m->tex1);
+        WlD3d8ZgxBind *b = &out->b[s];
+
+        b->bind = (uint8_t)(m->bind >> s & 1u), b->bind_alpha = (uint8_t)(m->bind_alpha >> s & 1u);
+        if (b->bind == 0 && b->bind_alpha == 0) {
+            continue;
+        }
+        if (t == NULL || !t->valid || (t->gx_format == WL_GX_TEX_C8 && t->tlut.key == 0u)) {
+            return false;
+        }
+        d3d8_texture_sampler_of_stage(dev, s, t, b->tss, &b->known, &b->s);
+        b->t = t;
+        b->key = t->key;
+        b->img[0] = t->image, b->img[1] = t->alpha_image, b->img[2] = t->tlut_entries;
+        b->shape = (uint8_t)((t->pow2 ? 1u : 0u) | (t->levels > 1u ? 2u : 0u) | (t->gx_format == WL_GX_TEX_C8 ? 4u : 0u));
+        b->ok = true;
+    }
+    return true;
+}
+
+// (xi fxkeep) the kept binds sent. false: a texture is no longer the one kept (made again, or given back); nothing of its is sent
+bool wl_d3d8_fxkeep_bind(WlD3d8Device *dev, const WlD3d8FxBinds *k) {
+    for (uint32_t s = 0; s < 2u; s++) {
+        const WlD3d8ZgxBind *b = &k->b[s];
+        D3d8Texture *t = (D3d8Texture *)b->t;
+
+        if (!b->ok) {
+            continue;
+        }
+        if ((uint8_t)((t->pow2 ? 1u : 0u) | (t->levels > 1u ? 2u : 0u) | (t->gx_format == WL_GX_TEX_C8 ? 4u : 0u)) != b->shape ||
+            !d3d8_texture_touch(dev, t, b->key, b->img)) {
+            return false;
+        }
+        if (b->bind_alpha) {
+            d3d8_texture_bind_given(dev, s + 4u, &t->alpha_obj, b->tss, b->known, &b->s);
+        }
+        if (b->bind && (b->shape & 4u)) {
+            d3d8_texture_bind_given_c8(dev, s, t, b->tss, b->known, &b->s);
+        } else if (b->bind) {
+            d3d8_texture_bind_given(dev, s, &t->obj, b->tss, b->known, &b->s);
+        }
+    }
+    return true;
+}
+
+// (xi fxkeep) wl_d3d8_zgx_class for an unlit draw: its position matrix, projection and fog planes, no normals and no eye
+bool wl_d3d8_fxkeep_place(WlD3d8Device *dev, const float wv[16], uint32_t zbias, WlD3d8ZgxClass *c) {
+    float mat[16], alpha = 0.0f, beta = 0.0f;
+
+    c->ortho = false;
+    composite_world(dev, wv, mat);
+    if (!depth_of_w(mat, &alpha, &beta, &c->ortho) || c->ortho) {
+        return false;
+    }
+    ext_xf(dev, mat, false, alpha, beta, d3d8_depth_bias_of(dev, zbias), c->pos, c->proj, &c->fn, &c->ffar);
+    memcpy(dev->transform[6], wv, sizeof dev->transform[6]);
+    dev->x.wv_ok = false;
+    return true;
 }
 
 void wl_d3d8_zgx_leave(WlD3d8Device *dev, bool lit_half) {

@@ -2804,6 +2804,7 @@ static struct {
     int8_t pal_shape;
     uint8_t pal_mats; // (xi P3 step 3) the channels whose colour words begin made their registers (an unlit palette draw's)
     float pos[3][4], nrm[3][3];
+    float env[2][4]; // (xi shine: wl_d3d8_external_env)
 } g_ext;
 
 const char *wl_d3d8_ext_why_name(unsigned why) {
@@ -3244,9 +3245,11 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
         dev->x.bv_vtx = vrange && x->vtx != NULL && x->vtx_n != 0u ? x->vtx : NULL;
         dev->x.bv_n = dev->x.bv_vtx != NULL ? x->vtx_n : 0u;
         dev->x.bv_key = x->vtx_key;
+        dev->x.lit_about = x->lit_about;
         if (!d3d8_ff_known(dev, decl, &rg, &ffd)) {
             ffd.gx_lit = false;
         }
+        dev->x.lit_about = false;
         dev->x.bv_vtx = NULL;
         dev->x.bv_n = 0u;
     }
@@ -3266,11 +3269,20 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
             return ext_refuse(dev, WL_D3D8_EXT_COMBINE, why);
         }
     }
-    if (!d3d8_ff_cached(dev, &comb, decl, &ffd, &cd) || (cd.derived.colors != 0 && !x->direct) ||
-        cd.count > D3D8_DL_WORDS) {
+    dev->x.from_position = x->direct && x->from_position; // (xi gxcast)
+    dev->x.from_normal = x->palette && x->from_normal && x->normal != NULL; // (xi shine)
+    dev->x.env_on = false;
+    const bool cached = d3d8_ff_cached(dev, &comb, decl, &ffd, &cd);
+
+    dev->x.from_position = false;
+    dev->x.from_normal = false;
+    if (!cached || (cd.derived.colors != 0 && !x->direct) || cd.count > D3D8_DL_WORDS) {
         return ext_refuse(dev, WL_D3D8_EXT_COORDS, why);
     }
-    if (x->direct && (cd.count != 0 || (cd.derived.colors & ~1u) != 0 || ((cd.derived.colors & 1u) && !x->has_color))) {
+    // (xi gxcast: positions alone, the unlit draw's colours the channels' registers, as a palette draw's)
+    const bool bare = x->direct && x->from_position && !lit;
+
+    if (x->direct && ((cd.count != 0 && !bare) || (cd.derived.colors & ~1u) != 0 || ((cd.derived.colors & 1u) && !x->has_color))) {
         // (xi gxzone: colour 1 the vertex's, a register's word at each vertex a list would hold, colour 0 not given)
         return ext_refuse(dev, WL_D3D8_EXT_COLORS, why);
     }
@@ -3320,6 +3332,19 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
             layout.texcoords_projected != 0u || layout.texcoords_normal_sphere != 0u || (lit && (pw->sent & 1u) == 0u)) {
             return ext_refuse(dev, WL_D3D8_EXT_PALETTE, why);
         }
+        // (a vertex of a matrix index and a position's index alone hangs GX, the GameCube guide's HW2 errata 1.3: a draw
+        // that reads no coordinate sends set 0's all the same)
+        if (!lit && !dev->x.env_on && (pw->sent & 1u) == 0u) {
+            if (pw->draw != dev->draw || x->texcoord == NULL) {
+                return ext_refuse(dev, WL_D3D8_EXT_PALETTE, why);
+            }
+            dev->words.sent |= 1u;
+            layout.texcoords |= 1u;
+        }
+        layout.matrix_index = 1u;
+        layout.texcoords_normal_sphere = layout.texcoords_normal_plain = dev->x.env_on ? 1u : 0u;
+    }
+    if (x->palette || bare) {
         // (the words every vertex would send, the colours an unlit draw takes from the register at each vertex: the
         // channels' material registers instead, GX_SRC_REG, which GX gives as it would interpolate those equal colours)
         pal_mats = 0;
@@ -3334,7 +3359,6 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
         if (k != cd.count) {
             return ext_refuse(dev, WL_D3D8_EXT_PALETTE, why);
         }
-        layout.matrix_index = 1u;
     }
     if (x->direct) {
         // (xi gxzone) every item direct (layout.indexed 0): the position, the normal when lit, colour 0 when the vertex
@@ -3343,7 +3367,8 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
         const D3d8ProgramWords *pw = &dev->words;
         unsigned c;
 
-        if (pw->draw != dev->draw || pw->sphere != 0 || pw->generated != 0 || layout.matrix_index ||
+        // (xi gxcast: a coordinate generated is from_position's alone, d3d8_ff_cached)
+        if (pw->draw != dev->draw || pw->sphere != 0 || (pw->generated != 0 && !x->from_position) || layout.matrix_index ||
             (layout.texcoord_s & pw->sent) != 0) {
             return ext_refuse(dev, WL_D3D8_EXT_COORDS, why);
         }
@@ -3376,13 +3401,13 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
         for (n = 0; n < D3D8_STAGES; n++) {
             layout.indexed |= (dev->words.sent >> n & 1u) ? (uint16_t)(1u << (WL_GX_DIRECT_ARRAY_TEXCOORD0 + n)) : 0u;
         }
-        layout.indexed |= lit ? (uint16_t)(1u << WL_GX_DIRECT_ARRAY_NORMAL) : 0u;
+        layout.indexed |= lit || dev->x.env_on ? (uint16_t)(1u << WL_GX_DIRECT_ARRAY_NORMAL) : 0u;
     }
     dev->x.pal_layout = x->palette; // (xi palskin: the matrix palette's index kept by light.c's layout)
     d3d8_ff_words_layout(dev, &layout); // (wl_gx_direct_layout, the coordinates' texgen: light.c)
     dev->x.pal_layout = false;
     d3d8_ff_lighting(&ffd);
-    for (n = 0; x->palette && n < 2u; n++) {
+    for (n = 0; n < 2u; n++) {
         if (pal_mats & (1u << n)) {
             wl_gx_direct_material(n, pal_mat[n]); // (xi palskin: the colour words above, as the registers)
         }
@@ -3393,20 +3418,28 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
         // (a vertex of the shape one matrix byte and `items` indices, no word: its bytes the same with and without words,
         // 1 + 2 items, and odd: one matrix byte; the indexed attributes the position, the normal lit, coordinate 0 sent)
         const uint64_t shape = wl_gx_direct_list_shape();
-        const unsigned items = 1u + (lit ? 1u : 0u) + (dev->words.sent & 1u);
-        const uint16_t want = (uint16_t)(1u << WL_GX_DIRECT_ARRAY_POSITION | (lit ? 1u << WL_GX_DIRECT_ARRAY_NORMAL : 0u) |
+        const bool env = dev->x.env_on, normal = lit || env; // (xi shine: a second matrix byte, and the normal's index)
+        const unsigned items = 1u + (normal ? 1u : 0u) + (dev->words.sent & 1u), mb = env ? 2u : 1u;
+        const uint16_t want = (uint16_t)(1u << WL_GX_DIRECT_ARRAY_POSITION | (normal ? 1u << WL_GX_DIRECT_ARRAY_NORMAL : 0u) |
                                          ((dev->words.sent & 1u) ? 1u << WL_GX_DIRECT_ARRAY_TEXCOORD0 : 0u));
 
-        if (shape == 0 || wl_gx_direct_list_vertex_bytes(shape, 0) != 1u + 2u * items ||
-            wl_gx_direct_list_vertex_bytes(shape, 0xFFFFu) != 1u + 2u * items || (dev->words.sent & ~1u) != 0u ||
+        if (shape == 0 || wl_gx_direct_list_vertex_bytes(shape, 0) != mb + 2u * items ||
+            wl_gx_direct_list_vertex_bytes(shape, 0xFFFFu) != mb + 2u * items || (dev->words.sent & ~1u) != 0u ||
             layout.indexed != want) {
             return ext_refuse(dev, WL_D3D8_EXT_PALETTE, why);
         }
-        g_ext.pal_shape = (int8_t)(lit ? 0 : (dev->words.sent & 1u) ? 1 : 2);
+        g_ext.pal_shape = (int8_t)(lit ? 0 : env ? 3 : (dev->words.sent & 1u) ? 1 : 2);
         g_ext.pal_mats = (uint8_t)pal_mats;
         memcpy(g_ext.pos, pos, sizeof g_ext.pos);
         if (lit) {
             memcpy(g_ext.nrm, ffd.lighting.normal_matrix, sizeof g_ext.nrm);
+        } else if (env) {
+            // (Direct3D's camera space, whatever eye space GX has: the texture's transform takes its numbers)
+            float wv[16];
+
+            d3d8_ff_world_view(dev, dev->transform[6], wv, dev->x.nwv);
+            d3d8_ff_normal_rows(dev->x.nwv, false, g_ext.nrm);
+            memcpy(g_ext.env, dev->x.env_tg, sizeof g_ext.env);
         } else {
             memset(g_ext.nrm, 0, sizeof g_ext.nrm);
             g_ext.nrm[0][0] = g_ext.nrm[1][1] = g_ext.nrm[2][2] = 1.0f;
@@ -3428,12 +3461,12 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
                 wl_gx_direct_array_words(WL_GX_DIRECT_ARRAY_TEXCOORD0 + n, x->texcoord, x->texcoord_stride);
             }
         }
-        if (lit) {
+        if (lit || dev->x.env_on) {
             wl_gx_direct_array_words(WL_GX_DIRECT_ARRAY_NORMAL, x->normal, x->normal_stride);
         }
     }
     memcpy(g_ext.colors, cd.colors, cd.count * sizeof *cd.colors);
-    g_ext.ncolors = x->palette ? 0u : cd.count; // (xi palskin: a palette draw's colours the registers' above)
+    g_ext.ncolors = x->palette || bare ? 0u : cd.count; // (xi palskin: a palette draw's colours the registers' above)
     g_ext.lit = lit;
     g_ext.sent = dev->words.sent;
     g_ext.open = true;
@@ -3588,6 +3621,15 @@ bool wl_d3d8_external_matrices(const WlD3d8Device *dev, float pos[3][4], float n
     }
     memcpy(pos, g_ext.pos, sizeof g_ext.pos);
     memcpy(nrm, g_ext.nrm, sizeof g_ext.nrm);
+    return true;
+}
+
+bool wl_d3d8_external_env(const WlD3d8Device *dev, float tg[2][4]) {
+    (void)dev;
+    if (!g_ext.open || !g_ext.palette || g_ext.pal_shape != 3) {
+        return false;
+    }
+    memcpy(tg, g_ext.env, sizeof g_ext.env);
     return true;
 }
 

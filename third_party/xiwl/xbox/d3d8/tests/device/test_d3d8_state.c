@@ -331,6 +331,45 @@ TEST every_input_of_the_state_changes_the_program(void) {
     PASS();
 }
 
+// A texture factor of its own at each of 24 draws, two programs in turn: the programs made at the first two draws alone,
+// the pictures those of programs made at every draw
+static void run_factors(void) {
+    WlD3d8Image red;
+    uint32_t k;
+
+    flat_texture(TEX, 0x06u, 0xFFFF8040u, &red);
+    wl_d3d8_clear(g_dev, 0, NULL, 0xF1u, 0xFF000000u, 1.0f, 0);
+    wl_d3d8_set_texture(g_dev, 0, &red);
+    for (k = 0; k < 24u; k++) {
+        stages_const(0xFF000000u | (k * 10u + 10u) << 16 | (250u - k * 10u) << 8 | k * 5u);
+        if (k & 1u) {
+            tss(0, WL_D3D8_TSS_COLOROP, D3D8_TOP_ADD);
+        }
+        quad(k, 0xFFFFFFFFu, 0);
+    }
+}
+
+TEST a_factor_of_its_own_makes_no_program(void) {
+    WlD3d8DrawStats on;
+
+    begin(false);
+    run_factors();
+    wl_d3d8_present(g_dev);
+    ASSERT_EQ(WL_OK, wl_d3d8_read_frame(g_dev, g_frame[0], W, H));
+    end();
+    begin(true);
+    run_factors();
+    wl_d3d8_present(g_dev);
+    ASSERT_EQ(WL_OK, wl_d3d8_read_frame(g_dev, g_frame[1], W, H));
+    wl_d3d8_draw_stats(g_dev, &on);
+    end();
+    ASSERT_MEM_EQ(g_frame[0], g_frame[1], sizeof g_frame[0]);
+    ASSERT(step_px(g_frame[1], 2) != step_px(g_frame[1], 4));
+    ASSERT_EQ(2u, on.state_made);
+    ASSERT_EQ(22u, on.state_found);
+    PASS();
+}
+
 // The run, then draws that repeat a draw (its bind and apply held: GX holds them), change a texture's sampler states
 // alone, and bind another texture and the first again; drawn with the binds and applies GX holds not sent and with
 // every one sent (the switch d3d8combine2old): the pictures byte for byte the same, the held ones counted
@@ -455,6 +494,7 @@ TEST two_textures_of_one_bucket_are_found_by_their_hints(void) {
 
 SUITE(d3d8_state) {
     RUN_TEST(every_input_of_the_state_changes_the_program);
+    RUN_TEST(a_factor_of_its_own_makes_no_program);
     RUN_TEST(the_binds_and_applies_gx_holds_are_not_sent);
     RUN_TEST(two_textures_of_one_bucket_are_found_by_their_hints);
 }

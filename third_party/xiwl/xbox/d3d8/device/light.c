@@ -909,19 +909,11 @@ bool d3d8_ff_eye_of(const WlD3d8Device *dev, const float wv[16]) {
 // sum S = Ga + sum La + sum Ld N.L. Directional lights alone (the caller's: no point light). nc NULL: the m vertices
 // fetched (dev->inputs, before light_vertex lights them); else nc's m (an external draw's: WlD3d8External.vtx). A vertex
 // whose colour 0 is 0 in a component takes 0 there either way.
-// (brightvtx) the verdicts of the caller's arrays kept (an external draw's, begun at every frame: Z4 keeps none), each
-// under every input vtx_bright_ok reads but the vertices (the arrays' address, count and the caller's hash of them): the
-// world-view's normals' matrix, the ambient, NORMALIZENORMALS, the material's emissive, each lamp's direction, diffuse and
-// ambient. A still view's lights repeat: the walk over the vertices made once.
-enum { BV_MEMO = 16, BV_KEY = 9 + 1 + 1 + 1 + 3 + 8 * 9 };
-typedef struct BvMemo {
-    const void *vtx;
-    uint32_t n, vkey, nk;
-    uint32_t key[BV_KEY];
-    bool ok;
-} BvMemo;
-static BvMemo g_bv_memo[BV_MEMO];
-static unsigned g_bv_next;
+// (brightvtx) the verdicts of the caller's arrays kept, by a hash of every input vtx_bright_ok reads. The lights are
+// hashed as the model sees them (each direction through the normals' matrix, and that matrix by itself for its scale), so
+// a camera that turns keeps its verdicts. Rounded to 1/4096 for the sums' last bits: far under a step of a colour.
+enum { BV_MEMO = 1024 };
+static uint64_t g_bv_memo[BV_MEMO]; // the hash, its lowest bit the verdict; 0 none
 
 static unsigned g_brightvtx;
 
@@ -939,20 +931,44 @@ unsigned wl_d3d8_get_brightvtx(void) {
     return g_brightvtx;
 }
 
-static uint32_t bv_key_of(const WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *lamps, uint32_t n, uint32_t *key) {
-    uint32_t k = 0, i;
+static uint64_t bv_mix(uint64_t h, uint32_t w) {
+    h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 29);
+}
 
-    memcpy(key + k, dev->x.nwv, 9u * sizeof(float)), k += 9u;
-    key[k++] = decl->regs;
-    key[k++] = dev->rs[WL_D3D8_RS_AMBIENT];
-    key[k++] = dev->rs[WL_D3D8_RS_NORMALIZENORMALS] != 0 ? 1u : 0u;
-    memcpy(key + k, dev->material.emissive, 3u * sizeof(float)), k += 3u;
-    for (i = 0; i < n && i < 8u; i++) {
-        memcpy(key + k, lamps[i].dir, 3u * sizeof(float)), k += 3u;
-        memcpy(key + k, lamps[i].l->diffuse, 3u * sizeof(float)), k += 3u;
-        memcpy(key + k, lamps[i].l->ambient, 3u * sizeof(float)), k += 3u;
+static uint64_t bv_mix_near(uint64_t h, float v, float per) {
+    return bv_mix(h, (uint32_t)(int32_t)lroundf(v * per));
+}
+
+static uint64_t bv_hash(const WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *lamps, uint32_t n,
+                        const WlD3d8VtxNc *nc, uint32_t m) {
+    const float *w = dev->x.nwv;
+    float size = 0.0f, per;
+    uint64_t h = bv_mix((uint64_t)(uintptr_t)nc, m);
+    uint32_t i, c;
+    int e;
+
+    h = bv_mix(bv_mix(h, dev->x.bv_key), decl->regs);
+    h = bv_mix(h, dev->rs[WL_D3D8_RS_AMBIENT]);
+    h = bv_mix(h, (n << 1) | (dev->rs[WL_D3D8_RS_NORMALIZENORMALS] != 0 ? 1u : 0u));
+    for (c = 0; c < 3; c++) {
+        h = bv_mix_near(h, dev->material.emissive[c], 4096.0f);
+        size = fmaxf(size, dot3(w + 3 * c, w + 3 * c));
     }
-    return k;
+    (void)frexpf(size * 1.4f, &e); // (1.4: a matrix with no scale is not on the edge of two exponents)
+    per = ldexpf(4096.0f, -(e / 2));
+    h = bv_mix(h, (uint32_t)e);
+    for (i = 0; i < 3; i++)
+        for (c = i; c < 3; c++)
+            h = bv_mix_near(h, dot3(w + 3 * i, w + 3 * c), per * per / 4096.0f);
+    for (i = 0; i < n; i++) {
+        for (c = 0; c < 3; c++) {
+            h = bv_mix_near(h, dot3(w + 3 * c, lamps[i].dir), per);
+            h = bv_mix_near(h, lamps[i].l->diffuse[c], 4096.0f);
+            h = bv_mix_near(h, lamps[i].l->ambient[c], 4096.0f);
+        }
+    }
+    return h;
 }
 
 static bool vtx_bright_walk(const WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *lamps, uint32_t n,
@@ -960,27 +976,22 @@ static bool vtx_bright_walk(const WlD3d8Device *dev, const D3d8Decl *decl, const
 
 static bool vtx_bright_ok(WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *lamps, uint32_t n,
                           const WlD3d8VtxNc *nc, uint32_t m) {
-    uint32_t key[BV_KEY], nk, i;
-    BvMemo *b;
+    uint64_t h, *kept;
+    bool ok;
 
-    if (nc == NULL || n > 8u) {
+    if (nc == NULL) {
         dev->dstats.bv_walks++;
         return vtx_bright_walk(dev, decl, lamps, n, nc, m);
     }
-    nk = bv_key_of(dev, decl, lamps, n, key);
-    for (i = 0; i < (uint32_t)BV_MEMO; i++) {
-        b = &g_bv_memo[i];
-        if (b->vtx == nc && b->n == m && b->vkey == dev->x.bv_key && b->nk == nk &&
-            memcmp(b->key, key, nk * sizeof(uint32_t)) == 0) {
-            return b->ok;
-        }
+    h = bv_hash(dev, decl, lamps, n, nc, m) | 2u;
+    kept = &g_bv_memo[(h >> 40) % BV_MEMO];
+    if ((*kept | 1u) == (h | 1u)) {
+        return (*kept & 1u) != 0;
     }
-    b = &g_bv_memo[g_bv_next++ % (unsigned)BV_MEMO];
     dev->dstats.bv_walks++;
-    b->ok = vtx_bright_walk(dev, decl, lamps, n, nc, m);
-    b->vtx = nc, b->n = m, b->vkey = dev->x.bv_key, b->nk = nk;
-    memcpy(b->key, key, nk * sizeof(uint32_t));
-    return b->ok;
+    ok = vtx_bright_walk(dev, decl, lamps, n, nc, m);
+    *kept = (h & ~(uint64_t)1u) | (ok ? 1u : 0u);
+    return ok;
 }
 
 static bool vtx_bright_walk(const WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *lamps, uint32_t n,
@@ -1309,6 +1320,9 @@ static bool gx_lights_impl(WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *
         exact = half_exact(r->c_lo, r->c_hi, b, a_lo, 0.0f);
         if (!exact && g_lh_tol != 0u) {
             exact = ff->by_tol = half_exact(r->c_lo, r->c_hi, b, a_lo, (float)g_lh_tol / 255.0f);
+        }
+        if (!exact && dev->x.lit_about) {
+            exact = ff->by_tol = true;
         }
         ff->by_bound = exact && !ff->by_tol && !(half_may(bl, a_lo) && half_exact(r->c_lo, r->c_hi, bl, a_lo, 0.0f));
     }
@@ -2372,6 +2386,169 @@ static uint32_t rgba_of(const float *v) {
     return (uint32_t)byte01(v[0]) << 24 | (uint32_t)byte01(v[1]) << 16 | (uint32_t)byte01(v[2]) << 8 | byte01(v[3]);
 }
 
+// light_vertex over many vertices for the case a town's are: a normal and a colour, no highlight and no spot light. What
+// is the same for every vertex is read once, and a lamp too far from one costs no square root. The sums are light_vertex's
+// in its order, so the bytes are the same.
+static bool g_light_words_old;
+
+void wl_d3d8_set_light_words_old(bool on) {
+    g_light_words_old = on;
+}
+
+typedef struct TownLamp {
+    float at[3], range, past2; // at: the place, or the direction toward it; past2: a square no distance in range has
+    float den[3], ambient[3], diffuse[3];
+    bool point, ambient_on;
+} TownLamp;
+
+static bool light_words_town(const WlD3d8Device *dev, const D3d8Decl *decl, const Lamp *lamps, uint32_t n, uint32_t *words,
+                             uint32_t count) {
+    static float unit[256];
+    const WlD3d8Material *mat = &dev->material;
+    const bool unit_normal = dev->rs[WL_D3D8_RS_NORMALIZENORMALS] != 0;
+    float col[2][4] = {{0}}, ga[4], in[D3D8_VSDE_TEXCOORD0][4];
+    const float *md, *ma, *me;
+    TownLamp t[8];
+    uint32_t i, c;
+
+    if (g_light_words_old || !has_reg(decl, D3D8_VSDE_NORMAL) || !has_reg(decl, D3D8_VSDE_DIFFUSE)) {
+        return false;
+    }
+    if (unit[255] == 0.0f) {
+        for (i = 0; i < 256u; i++) {
+            unit[i] = (float)i * (1.0f / 255.0f);
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const WlD3d8Light *l = lamps[i].l;
+
+        if (l->type != D3D8_LIGHT_DIRECTIONAL && l->type != D3D8_LIGHT_POINT) {
+            return false;
+        }
+        t[i].point = l->type == D3D8_LIGHT_POINT;
+        for (c = 0; c < 3u; c++) {
+            t[i].at[c] = t[i].point ? lamps[i].pos[c] : -lamps[i].dir[c];
+            t[i].ambient[c] = l->ambient[c];
+            t[i].diffuse[c] = l->diffuse[c];
+        }
+        t[i].ambient_on = l->ambient[0] != 0.0f || l->ambient[1] != 0.0f || l->ambient[2] != 0.0f;
+        t[i].range = l->range;
+        t[i].past2 = l->range * l->range * 1.001f;
+        t[i].den[0] = l->attenuation0, t[i].den[1] = l->attenuation1, t[i].den[2] = l->attenuation2;
+    }
+    // (the sources asked of a stand-in for the vertex, and its place in it taken for the vertex's colour)
+    memset(in, 0, sizeof in);
+    md = source(dev, decl, (const float (*)[4])in, WL_D3D8_RS_DIFFUSEMATERIALSOURCE, mat->diffuse);
+    ma = source(dev, decl, (const float (*)[4])in, WL_D3D8_RS_AMBIENTMATERIALSOURCE, mat->ambient);
+    me = source(dev, decl, (const float (*)[4])in, WL_D3D8_RS_EMISSIVEMATERIALSOURCE, mat->emissive);
+    md = md == in[D3D8_VSDE_DIFFUSE] ? col[0] : md == in[D3D8_VSDE_SPECULAR] ? col[1] : md;
+    ma = ma == in[D3D8_VSDE_DIFFUSE] ? col[0] : ma == in[D3D8_VSDE_SPECULAR] ? col[1] : ma;
+    me = me == in[D3D8_VSDE_DIFFUSE] ? col[0] : me == in[D3D8_VSDE_SPECULAR] ? col[1] : me;
+    argb_floats(dev->rs[WL_D3D8_RS_AMBIENT], ga);
+    for (; count != 0; count--, words += 9) {
+        float v[3], normal[3], p[3], nrm[3], amb[3] = {0, 0, 0}, dif[3] = {0, 0, 0}, out[4];
+        const uint32_t rgba = words[6];
+
+        memcpy(v, words, sizeof v);
+        memcpy(normal, words + 3, sizeof normal);
+        col[0][0] = unit[rgba >> 24], col[0][1] = unit[rgba >> 16 & 0xFFu];
+        col[0][2] = unit[rgba >> 8 & 0xFFu], col[0][3] = unit[rgba & 0xFFu];
+        point(v, dev->x.wv, p);
+        vec3(normal, dev->x.nwv, nrm);
+        if (unit_normal) {
+            normalize3(nrm);
+        }
+        for (i = 0; i < n; i++) {
+            const TownLamp *a = &t[i];
+            float ld[3], att = 1.0f, ndl;
+
+            if (a->point) {
+                float d2, dist, den;
+
+                ld[0] = a->at[0] - p[0];
+                ld[1] = a->at[1] - p[1];
+                ld[2] = a->at[2] - p[2];
+                d2 = dot3(ld, ld);
+                if (d2 > a->past2) {
+                    continue;
+                }
+                dist = sqrtf(d2);
+                if (dist > a->range) {
+                    continue;
+                }
+                if (dist > 1e-30f) {
+                    ld[0] /= dist;
+                    ld[1] /= dist;
+                    ld[2] /= dist;
+                }
+                den = a->den[0] + a->den[1] * dist + a->den[2] * dist * dist;
+                att = den > 1e-20f ? 1.0f / den : 1.0f;
+            } else {
+                memcpy(ld, a->at, sizeof ld);
+            }
+            for (c = 0; c < 3u && a->ambient_on; c++) {
+                amb[c] += a->ambient[c] * att;
+            }
+            ndl = dot3(nrm, ld);
+            if (!(ndl > 0.0f)) {
+                continue;
+            }
+            for (c = 0; c < 3u; c++) {
+                dif[c] += a->diffuse[c] * ndl * att;
+            }
+        }
+        for (c = 0; c < 3u; c++) {
+            out[c] = me[c] + ma[c] * (ga[c] + amb[c]) + md[c] * dif[c];
+        }
+        out[3] = md[3];
+        words[6] = rgba_of(out);
+    }
+    return true;
+}
+
+// (xi ownlight) Colour 0 of a zone draw's vertices as light_vertex gives it, with the lights and the world the caller's: given
+// in the world's own space the colours do not move with the camera. The material and the lighting states are the device's.
+// words: nine a vertex (x y z nx ny nz rgba u v), their colours written over.
+bool wl_d3d8_light_words(WlD3d8Device *dev, const WlD3d8Light *lights, uint32_t n, const float world[16], uint32_t *words,
+                         uint32_t count) {
+    static const float still[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    static const float still3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const D3d8Decl *decl = dev != NULL ? d3d8_decl_current(dev) : NULL;
+    float wv[16], nwv[9], in[D3D8_VSDE_TEXCOORD0][4];
+    Lamp lamps[8];
+    uint32_t i;
+
+    // (a highlight follows the eye)
+    if (decl == NULL || n > 8u || dev->rs[WL_D3D8_RS_LIGHTING] == 0 || dev->rs[WL_D3D8_RS_SPECULARENABLE] != 0 ||
+        dev->rs[WL_D3D8_RS_VERTEXBLEND] != 0) {
+        return false;
+    }
+    memset(in, 0, sizeof in);
+    for (i = 0; i < n; i++) {
+        lamps[i].l = &lights[i];
+        lamp_derive(&lights[i], still, still3, &lamps[i]);
+    }
+    memcpy(wv, dev->x.wv, sizeof wv);
+    memcpy(nwv, dev->x.nwv, sizeof nwv);
+    memcpy(dev->x.wv, world, sizeof wv);
+    normal_matrix(world, dev->x.nwv);
+    count = light_words_town(dev, decl, lamps, n, words, count) ? 0u : count;
+    for (i = 0; i < count; i++, words += 9) {
+        memcpy(in[D3D8_VSDE_POSITION], words, 12);
+        in[D3D8_VSDE_POSITION][3] = 1.0f;
+        memcpy(in[D3D8_VSDE_NORMAL], words + 3, 12);
+        for (uint32_t c = 0; c < 4u; c++) {
+            in[D3D8_VSDE_DIFFUSE][c] = (float)(words[6] >> (24u - 8u * c) & 0xFFu) * (1.0f / 255.0f);
+            in[D3D8_VSDE_SPECULAR][c] = 0.0f;
+        }
+        light_vertex(dev, decl, in, lamps, n);
+        words[6] = rgba_of(in[D3D8_VSDE_DIFFUSE]);
+    }
+    memcpy(dev->x.wv, wv, sizeof wv);
+    memcpy(dev->x.nwv, nwv, sizeof nwv);
+    return true;
+}
+
 bool d3d8_ff_cached(WlD3d8Device *dev, const D3d8Combine *c, const D3d8Decl *decl, const D3d8FfDraw *ff,
                     D3d8CachedDraw *out) {
     D3d8ProgramWords *pw = &dev->words;
@@ -2379,7 +2556,7 @@ bool d3d8_ff_cached(WlD3d8Device *dev, const D3d8Combine *c, const D3d8Decl *dec
     const uint32_t stages = c->texcoords & ((1u << D3D8_STAGES) - 1u);
     const bool lit = dev->rs[WL_D3D8_RS_LIGHTING] != 0;
     float tg[D3D8_STAGES][2][4];
-    uint32_t n, k, sent = 0, texgen = 0, regs = 1u << D3D8_VSDE_POSITION;
+    uint32_t n, k, sent = 0, texgen = 0, generated = 0, regs = 1u << D3D8_VSDE_POSITION;
 
     if (lit && (!ff->gx_lit || !has_reg(decl, D3D8_VSDE_NORMAL))) {
         dev->dstats.ffa_refused_lit++;
@@ -2396,6 +2573,26 @@ bool d3d8_ff_cached(WlD3d8Device *dev, const D3d8Combine *c, const D3d8Decl *dec
         const uint32_t reg = D3D8_VSDE_TEXCOORD0 + (tci & 3u);
 
         if (!(stages & (1u << n))) {
+            continue;
+        }
+        if (dev->x.from_position && tci >> 16 == 2u && (flags & 0x1FFu) == 2u) {
+            for (k = 0; k < 2u; k++) {
+                for (uint32_t i = 0; i < 4u; i++) {
+                    tg[n][k][i] = dev->transform[2 + n][4u * i + k] * c->scale[n][k];
+                }
+            }
+            generated |= 1u << n;
+            texgen |= 1u << n;
+            continue;
+        }
+        if (dev->x.from_normal && !lit && n == 0u && tci >> 16 == 1u && (flags & 0x1FFu) == 2u &&
+            has_reg(decl, D3D8_VSDE_NORMAL)) {
+            for (k = 0; k < 2u; k++) {
+                for (uint32_t i = 0; i < 4u; i++) {
+                    dev->x.env_tg[k][i] = dev->transform[2][4u * i + k] * c->scale[0][k];
+                }
+            }
+            dev->x.env_on = true;
             continue;
         }
         if ((tci & 0xFFFF0000u) != 0 || (flags & 0x100u) != 0 || element_comps(decl, reg) != 2u) {
@@ -2457,10 +2654,10 @@ bool d3d8_ff_cached(WlD3d8Device *dev, const D3d8Combine *c, const D3d8Decl *dec
     pw->texgen = (uint8_t)texgen;
     pw->sphere = 0;
     pw->sent = (uint8_t)sent;
-    pw->generated = 0;
+    pw->generated = (uint8_t)generated;
     for (n = 0; n < D3D8_STAGES; n++) {
         if (texgen & (1u << n)) {
-            pw->first[n] = (uint8_t)n;
+            pw->first[n] = (generated & (1u << n)) ? (uint8_t)D3D8_TG_FROM_POSITION : (uint8_t)n;
             memcpy(pw->tg[n], tg[n], sizeof pw->tg[n]);
         }
     }

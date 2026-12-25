@@ -819,6 +819,8 @@ void d3d8_texture_sampler_of_stage(WlD3d8Device *dev, uint32_t stage, const D3d8
                                    WlGxSampler *s);
 void d3d8_texture_bind_given(WlD3d8Device *dev, uint32_t map, const WlGxTexObj *obj, const uint32_t tss[6], bool known,
                              const WlGxSampler *s);
+void d3d8_texture_bind_given_c8(WlD3d8Device *dev, uint32_t stage, const D3d8Texture *t, const uint32_t tss[6], bool known,
+                                const WlGxSampler *s);
 void d3d8_textures_invalidate(WlD3d8Device *dev, uint32_t va, uint32_t bytes);
 void d3d8_textures_forget(WlD3d8Device *dev, uint32_t key);
 void d3d8_textures_clear(WlD3d8Device *dev);
@@ -826,7 +828,7 @@ void d3d8_textures_clear(WlD3d8Device *dev);
 bool d3d8_textures_evict(WlD3d8Device *dev);
 // The textures given back that make the free piece `bytes` asks for where it costs least (texture.c, evictroom):
 // false when it gave none back (the least recently used then, d3d8_textures_evict).
-bool d3d8_textures_evict_room(WlD3d8Device *dev, uint32_t bytes);
+bool d3d8_textures_evict_room(WlD3d8Device *dev, uint32_t bytes, bool *never);
 // (xi texfirst S7a) at a present, once the frame is sent: textures this frame did not draw given back until the
 // largest free piece holds the reserve (wl_d3d8_set_texreserve_kb; 0: none, as before)
 void d3d8_textures_reserve(WlD3d8Device *dev);

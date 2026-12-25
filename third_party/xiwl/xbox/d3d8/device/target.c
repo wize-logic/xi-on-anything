@@ -682,10 +682,17 @@ D3d8Texture *d3d8_target_texture(WlD3d8Device *dev, const WlD3d8Image *im) {
         if (!dev->psh3_off && dev->target_va[i] != im->data_va) {
             continue;
         }
-        if (t->data_va == im->data_va && t->data_va != 0 && wl_gx_target_held(t)) {
+        if (t->data_va == im->data_va && t->data_va != 0) {
+            const bool own = (int)i + 1 == dev->x.current;
+
             // (xi shadow: a target beside the owner, or the owner under a side target's draws, drawn into since its
             // last copy: copied out now, for this draw)
-            flushed(dev, t);
+            if (wl_gx_target_held(t) && !(own && dev->x.feedback == 2u && t->resolved)) {
+                flushed(dev, t);
+            }
+            if (own && dev->x.feedback != 0u) {
+                dev->x.feedback = 2u;
+            }
         }
         if (t->data_va == im->data_va && t->data_va != 0 && t->resolved && t->tex != NULL && t->tex->valid) {
             if ((int)i + 1 == dev->x.owner) {
@@ -697,6 +704,10 @@ D3d8Texture *d3d8_target_texture(WlD3d8Device *dev, const WlD3d8Image *im) {
         }
     }
     return NULL;
+}
+
+void wl_d3d8_feedback_hold(WlD3d8Device *dev, bool on) {
+    dev->x.feedback = on ? 1u : 0u;
 }
 
 void d3d8_targets_invalidate(WlD3d8Device *dev, uint32_t va, uint32_t bytes) {

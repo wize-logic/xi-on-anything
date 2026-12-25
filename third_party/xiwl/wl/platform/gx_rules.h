@@ -208,6 +208,9 @@ typedef struct WlGxRules {
     uint32_t count[WL_GXR_COUNT];
     WlGxRuleCase cases[WL_GXR_COUNT][WL_GX_RULES_LOGGED];
     bool log; // log each rule's first cases as they come (else only kept)
+    // a display list's bytes at the address its call names (NULL: not known, the list not followed)
+    const uint8_t *(*list)(uint32_t address, uint32_t bytes);
+    uint32_t lists; // calls followed
 } WlGxRules;
 
 void wl_gx_rules_init(WlGxRules *r);

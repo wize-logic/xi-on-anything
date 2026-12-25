@@ -460,9 +460,30 @@ void wl_d3d8_set_new_address(WlD3d8Device *dev, bool on) {
     }
 }
 
+// An ask that failed, in the log: the pieces that stay when every texture goes, which is what splits the arena
+static void no_room_log(const D3d8Memory *m, uint32_t bytes, bool high) {
+    static const char *const names[WL_D3D8_OWNER_COUNT] = {"texture", "tlut", "target", "park", "arrays", "lent",
+                                                           "scratch"};
+    const D3d8Arena *a = &m->arena;
+    char line[240];
+    int at = 0;
+    uint32_t i;
+
+    line[0] = 0;
+    for (i = 0; i < a->count && a->owners != NULL && at < (int)sizeof line - 32; i++) {
+        if (a->owners[i] >= WL_D3D8_OWNER_TARGET && a->owners[i] < WL_D3D8_OWNER_COUNT) {
+            at += snprintf(line + at, sizeof line - (size_t)at, " %s %u+%u", names[a->owners[i]],
+                           (unsigned)(a->blocks[i].off >> 10), (unsigned)(a->blocks[i].bytes >> 10));
+        }
+    }
+    WL_LOG_W(D3D8_TAG, "memory: no room for %u KB%s: %u KB of %u given out, the largest free %u KB (%u so far); staying:%s",
+             (unsigned)(bytes >> 10), high ? " (scratch)" : "", (unsigned)(a->used >> 10), (unsigned)(a->bytes >> 10),
+             (unsigned)(d3d8_arena_largest(a) >> 10), (unsigned)m->failed, line);
+}
+
 void *d3d8_mem_get(WlD3d8Device *dev, size_t bytes, bool high) {
     D3d8Memory *m = &dev->memory;
-    bool waited = false;
+    bool waited = false, never;
     void *p;
 
     if (bytes == 0 || bytes > 0xFFFFFFE0u) {
@@ -493,7 +514,8 @@ void *d3d8_mem_get(WlD3d8Device *dev, size_t bytes, bool high) {
             m->idle = d3d8_retired_release(dev, true);
             continue;
         }
-        if (!d3d8_textures_evict_room(dev, (uint32_t)bytes) && !d3d8_textures_evict(dev)) {
+        // (room no texture's going can make: all kept, not all given back for an ask that fails after all)
+        if (!d3d8_textures_evict_room(dev, (uint32_t)bytes, &never) && (never || !d3d8_textures_evict(dev))) {
             // ((xi crowdtex) a copy's ask with the frames' textures kept: not the vertex arrays' region either; the
             // overflow is asked next, then this ask again as before: texture.c tex_piece)
             if (!m->keep_frames && (d3d8_vbcache_evict(dev) || lent_back_last(dev))) {
@@ -501,6 +523,9 @@ void *d3d8_mem_get(WlD3d8Device *dev, size_t bytes, bool high) {
             }
             m->failed += !m->keep_frames; // ((xi crowdtex) a kept ask's no is the overflow's turn, not a failure)
             m->behind = waited && !m->idle; // (after a wait that failed, what was given back stays retired)
+            if (!m->keep_frames && (m->failed <= 16u || m->failed % 64u == 0)) {
+                no_room_log(m, (uint32_t)bytes, high);
+            }
             break;
         }
     }
@@ -622,6 +647,17 @@ void d3d8_mem_put(WlD3d8Device *dev, void *p) {
 // a scratch buffer larger than this is given back at each present (a frame's big draw has it again)
 enum { SCRATCH_KEEP = 256u << 10 };
 
+// A scratch the arena has no free piece for, from the heap while that keeps the room the textures' overflow leaves it.
+// The processor alone reads it, and in the arena one draw's gave back a frame's textures (FFXI's town: 1.2 MB for a
+// mesh of 5,000 vertices).
+static void *scratch_heap(WlD3d8Device *dev, size_t bytes) {
+    uint32_t room = g_texevict && g_over_room != NULL ? g_over_room() : 0u;
+    void *p = room > g_over_floor && room - g_over_floor >= bytes ? heap_get(bytes) : NULL;
+
+    dev->dstats.scratch_heap += p != NULL;
+    return p;
+}
+
 void *d3d8_grow(WlD3d8Device *dev, void *p, uint32_t *cap, uint32_t need, size_t size, bool keep) {
     uint32_t n;
     void *q;
@@ -633,6 +669,9 @@ void *d3d8_grow(WlD3d8Device *dev, void *p, uint32_t *cap, uint32_t need, size_t
     while (n < need && n < 0x80000000u) {
         n *= 2u;
     }
+    if (!keep && n >= need && need > 1024u) {
+        n = (need + need / 8u + 63u) & ~63u; // (not copied as it grows: no more than the draw needs, and a little)
+    }
     if (n < need || (size_t)n * size / size != n) {
         q = NULL;
     } else {
@@ -642,7 +681,9 @@ void *d3d8_grow(WlD3d8Device *dev, void *p, uint32_t *cap, uint32_t need, size_t
             *cap = 0;
         }
         dev->memory.asking_scratch = true; // (xi arrayskeep: the arrays' region not kept for a draw's scratch)
-        q = d3d8_mem_get(dev, (size_t)n * size, true);
+        q = d3d8_mem_get_free(dev, (size_t)n * size, true);
+        q = q != NULL ? q : scratch_heap(dev, (size_t)n * size);
+        q = q != NULL ? q : d3d8_mem_get(dev, (size_t)n * size, true);
         dev->memory.asking_scratch = false;
     }
     if (q == NULL) {

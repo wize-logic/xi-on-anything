@@ -728,7 +728,7 @@ void wl_gx_direct_layout(const WlGxDirectLayout *layout) {
     GX_SetVtxAttrFmt(DIRECT_FORMAT, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     // (a lit layout's normal and the projected coordinates: the normal's three numbers, or the
     // normal, binormal and tangent's nine, a lit layout's normal first)
-    d.projected = layout->lit ? 1u : 0u;
+    d.projected = layout->lit || layout->texcoords_normal_plain ? 1u : 0u;
     for (n = 0; n < 8; n++) {
         d.projected += (layout->texcoords_projected >> n) & 1u;
     }
@@ -806,6 +806,10 @@ void wl_gx_direct_layout(const WlGxDirectLayout *layout) {
                 continue;
             }
             GX_SetTexCoordGen((u16)(GX_TEXCOORD0 + n), GX_TG_MTX3x4, sources[before < 3u ? before : 2u], GX_IDENTITY);
+            continue;
+        }
+        if (layout->matrix_index && (layout->texcoords_normal_plain & (1u << n))) {
+            GX_SetTexCoordGen((u16)(GX_TEXCOORD0 + n), GX_TG_MTX2x4, GX_TG_NRM, GX_TEXMTX0);
             continue;
         }
         if (layout->matrix_index && (layout->texcoords_normal_sphere & (1u << n))) {
@@ -1116,6 +1120,10 @@ void wl_gx_direct_fifo_verify(uint32_t every) {
     }
 }
 
+void wl_gx_direct_rules(bool on) {
+    gr_arm(on);
+}
+
 static void fv_hex(const char *what, const uint8_t *bytes, uint32_t from, uint32_t to, uint32_t have) {
     static const char hex[] = "0123456789abcdef";
     char line[3 * 64 + 1];
@@ -1377,9 +1385,51 @@ static struct {
     uint8_t carry[GR_CARRY];
 } gr;
 
+// The lists of the frame under way, summed at their calls and again as the next frame starts. A list whose bytes
+// changed in between was written over while the GPU may still have had it to read.
+#define GR_CALLS 16384u
+static struct {
+    struct {
+        uint32_t address, bytes, sum;
+    } *call;
+    uint32_t n, lost, checked, changed;
+} grl;
+
+static uint32_t gr_sum(uint32_t address, uint32_t bytes) {
+    const uint32_t *p = (const uint32_t *)(uintptr_t)(0x80000000u | address);
+    uint32_t i, sum = 0;
+
+    for (i = 0; i < bytes / 4u; i++) {
+        sum = (sum << 5 | sum >> 27) ^ p[i];
+    }
+    return sum;
+}
+
+static void gr_lists_check(void) {
+    uint32_t i;
+
+    for (i = 0; i < grl.n; i++) {
+        grl.checked++;
+        if (gr_sum(grl.call[i].address, grl.call[i].bytes) != grl.call[i].sum && grl.changed++ < 12u) {
+            WL_LOG_E("GXRULES", "list-changed: %08x, %u bytes, call %u of %u in its frame",
+                     (unsigned)grl.call[i].address, (unsigned)grl.call[i].bytes, (unsigned)i, (unsigned)grl.n);
+        }
+    }
+    grl.n = 0;
+}
+
+// a display list where the processor sees it: lists lie in memory the processor wrote through its cache
+static const uint8_t *gr_list(uint32_t address, uint32_t bytes) {
+    if (address + bytes > 0x01800000u && (address < 0x10000000u || address + bytes > 0x14000000u)) {
+        return NULL;
+    }
+    return (const uint8_t *)(uintptr_t)(0x80000000u | address);
+}
+
 static void gr_arm(bool on) {
     if (on && !gr.armed) {
         wl_gx_rules_init(&gr.rules);
+        gr.rules.list = gr_list;
         gr.started = false;
         gr.next_summary = 0;
     }
@@ -1447,7 +1497,7 @@ static void gr_summary(uint64_t now) {
         WL_LOG_I("GXRULES",
                  "%u s: %u commands, %u primitives, %u frames, %u KB fed (%u feeds); cost %u us (%u.%02u%% of the "
                  "time, %u us a frame); in all %u draws broke a rule, %u out of step, %u of a format not seen, %u "
-                 "starts (%u missed), %u display lists not followed",
+                 "starts (%u missed), %u display lists followed, %u not",
                  (unsigned)ticks_to_secs(window), (unsigned)(r->commands - gr.window_commands),
                  (unsigned)(r->primitives - gr.window_primitives), (unsigned)frames,
                  (unsigned)((r->bytes - gr.window_bytes) >> 10), (unsigned)gr.pumps, (unsigned)us,
@@ -1455,7 +1505,7 @@ static void gr_summary(uint64_t now) {
                  (unsigned)(window != 0 ? gr.window_spent * 10000u / window % 100u : 0u),
                  (unsigned)(frames != 0 ? us / frames : 0u), (unsigned)r->broken_draws,
                  (unsigned)r->count[WL_GXR_OUT_OF_STEP], (unsigned)r->unknown_size, (unsigned)gr.starts,
-                 (unsigned)gr.missed, (unsigned)r->calls);
+                 (unsigned)gr.missed, (unsigned)r->lists, (unsigned)r->calls);
         // (not rules: texture memory's regions as a cache, GX.pdf 8.6.2 p75; the images tmem-alias kept)
         WL_LOG_I("GXRULES", "  TMEM: %u draws read a map whose level 0 is larger than its region (legal, a cache), "
                             "%u images read since the last invalidation, %u not kept (table full)",
@@ -1473,6 +1523,8 @@ static void gr_summary(uint64_t now) {
         }
         WL_LOG_I("GXRULES", "  texture flushes in all: %u imask, %u GXTexModeSync", (unsigned)r->tex_flushes,
                  (unsigned)r->tex_syncs);
+        WL_LOG_I("GXRULES", "  lists read again a frame on: %u, %u changed, %u not kept", (unsigned)grl.checked,
+                 (unsigned)grl.changed, (unsigned)grl.lost);
     }
     gr.next_summary = now + secs_to_ticks(GR_SUMMARY_S);
     gr.window_start = now;
@@ -1536,10 +1588,30 @@ static void gr_pump(uint32_t least) {
     }
 }
 
+void wl_gx_wii_rules_list(const void *list, uint32_t bytes) {
+    if (__builtin_expect(!gr.armed || fv.every != 0, 1)) {
+        return;
+    }
+    if (grl.call == NULL) {
+        grl.call = malloc(GR_CALLS * sizeof *grl.call);
+    }
+    if (grl.call != NULL && grl.n < GR_CALLS) {
+        const uint32_t address = (uint32_t)(uintptr_t)list & 0x3FFFFFFFu;
+
+        grl.call[grl.n].address = address;
+        grl.call[grl.n].bytes = bytes;
+        grl.call[grl.n++].sum = gr_sum(address, bytes);
+    } else {
+        grl.lost++;
+    }
+    gr_pump(GR_PUMP_BYTES / 16u);
+}
+
 void wl_gx_wii_rules_frame(void) {
     if (__builtin_expect(!gr.armed, 1)) {
         return;
     }
+    gr_lists_check();
     if (gr.started) {
         gr_pump(1u);
     }
@@ -2087,6 +2159,15 @@ void wl_gx_direct_matrix_arrays(const void *pos, uint32_t pos_stride, const void
     wl_gx_wii_hang_event('A', (uint32_t)(uintptr_t)pos, (uint32_t)GX_POSMTXARRAY << 8 | pos_stride);
     GX_InvVtxCache();
     wl_gx_shadow_fifo(WL_GX_FIFO_STATE, 12u); // (two CP writes of 6 bytes)
+    wl_gx_wii_note_commands();
+}
+
+void wl_gx_direct_texture_matrix_array(const void *tex, uint32_t stride) {
+    if (d.in_primitive || tex == NULL || stride > 255u) {
+        return;
+    }
+    GX_SetArray(GX_TEXMTXARRAY, (void *)(uintptr_t)tex, (u8)stride);
+    wl_gx_shadow_fifo(WL_GX_FIFO_STATE, 6u);
     wl_gx_wii_note_commands();
 }
 
@@ -2665,10 +2746,10 @@ void wl_gx_direct_stats(WlGxDirectStats *out) {
 
 // ---- dlist (wave fps11): display lists (gx_direct.h) ----------------------------------------------------------------
 
-// (a diagnostic that reads every primitive's own bytes in the FIFO: fifoverify and its GX rules, a bisection's
+// (a diagnostic that reads every primitive's own bytes in the FIFO: fifoverify, a bisection's
 // counts, the GX state ledger, whose GX_CallDispList wrapper forgets every slot: no list made or called)
 static bool lists_refused(void) {
-    return d.bisect_on || fv.every != 0 || gr.started || wl_gx_ledger_active;
+    return d.bisect_on || fv.every != 0 || wl_gx_ledger_active;
 }
 
 // the stores of the layout's vertex (input_of's order; a matrix_index layout's bytes first, two with approxskin's
@@ -2739,6 +2820,7 @@ bool wl_gx_direct_list_call(const WlGxDirectList *list) {
     // is 0, which GX_ClearVtxDesc sets non-zero (| 0x200: the position direct) and nothing but GX_Init writes again:
     // wl_gx_direct_layout's GX_ClearVtxDesc runs before any layout is known, so it is never sent here.
     GX_CallDispList((void *)(uintptr_t)list->data, list->bytes);
+    wl_gx_wii_rules_list(list->data, list->bytes);
     // (the FIFO's bytes, a model: the call's nine and the flush's strip; GX reads the list's by DMA)
     wl_gx_shadow_fifo(WL_GX_FIFO_VERTEX, 9u + (flush ? 3u + XF_FLUSH_VERTICES * d.vertex_bytes : 0u));
     d.stats.draws += list->primitives;
@@ -2786,6 +2868,7 @@ bool wl_gx_direct_list_call_zgx(const WlGxDirectList *list) {
     wl_hitclock_begin(WL_HC_ZGXCGX);
     wl_gpu_buffer_sync(); // (the list's write-back, owed since its end: paid before GX may read it)
     GX_CallDispList((void *)(uintptr_t)list->data, list->bytes); // (wl_gx_direct_list_call's: its lazy state, then the call)
+    wl_gx_wii_rules_list(list->data, list->bytes);
     wl_hitclock_end(WL_HC_ZGXCGX);
     wl_gx_shadow_fifo(WL_GX_FIFO_VERTEX, 9u + (flush ? 3u + XF_FLUSH_VERTICES * d.vertex_bytes : 0u));
     d.stats.draws += list->primitives;
@@ -2999,7 +3082,7 @@ static void layout_host(const WlGxDirectLayout *layout) {
     d.frame_set = 0;
     d.stats.layouts++;
     d.order_count = 0;
-    d.projected = layout->lit ? 1u : 0u;
+    d.projected = layout->lit || layout->texcoords_normal_plain ? 1u : 0u;
     (void)input_of(layout, WL_GX_DIRECT_ARRAY_POSITION, 3);
     if (d.projected == 1u) {
         (void)input_of(layout, WL_GX_DIRECT_ARRAY_NORMAL, 3);

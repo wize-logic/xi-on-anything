@@ -91,7 +91,7 @@ static void descriptor_slot(WlGxDirectDescriptor *out, const WlGxDirectLayout *l
 }
 
 void wl_gx_direct_descriptor(const WlGxDirectLayout *layout, bool gaps, WlGxDirectDescriptor *out) {
-    unsigned n, projected = layout->lit ? 1u : 0u, inputs = 0;
+    unsigned n, projected = layout->lit || layout->texcoords_normal_plain ? 1u : 0u, inputs = 0;
 
     memset(out, 0, sizeof *out);
     out->matrix_index = layout->matrix_index != 0;

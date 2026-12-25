@@ -595,12 +595,14 @@ TEST direct_brightvtx_by_the_vertices(void) {
     PASS();
 }
 
-// (brightvtx) the verdict kept: the same world, lights and arrays at every frame walk the vertices once; another hash of
+// (brightvtx) the verdict kept: the same world, lights and arrays walk the vertices once, wherever the camera; another hash of
 // the arrays (the caller's vtx_key: other vertices at the same address), or a light changed, walks them again
 TEST direct_brightvtx_kept(void) {
     static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     static const float proj0[16] = {1.299f, 0, 0, 0, 0, 1.732f, 0, 0, 0, 0, 50.0f / 49.0f, 1, 0, 0, -50.0f / 49.0f, 0};
     static const float world[16] = {0.955f, 0, -0.296f, 0, 0, 1, 0, 0, 0.296f, 0, 0.955f, 0, 0.1f, 0, 4.5f, 1};
+    static const float turned[16] = {0.9986295f, 0, 0.0523360f, 0, 0, 1, 0, 0,
+                                     -0.0523360f, 0, 0.9986295f, 0, 0, 0, 0, 1};
     WlGxSoftConfig soft;
     WlD3d8Config dc;
     WlD3d8Viewport vp = {0, 0, W, H, 0.0f, 1.0f};
@@ -639,6 +641,7 @@ TEST direct_brightvtx_kept(void) {
         if (f == 3u) {
             x.vtx_key = 0x5678u; // (other vertices at the same address: walked again)
         }
+        wl_d3d8_set_transform(g_dev, 0, f == 2u || f == 4u ? turned : ident); // (the camera turns: still kept)
         if (f == 5u) {
             WlD3d8Light l;
 

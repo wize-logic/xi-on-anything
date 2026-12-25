@@ -401,7 +401,7 @@ TEST a_frame_beyond_the_budget_is_lent_room_given_back_for_a_texture(bool old) {
     wl_d3d8_draw_stats(g_dev, &st);
     ASSERT_EQ(old ? 0u : 1u, st.vbc_lent_back);
     ASSERT_EQ(0u, st.vbc_lent_kb);
-    ASSERT_EQ(old ? 1u : 0u, st.textures_evicted); // (the switch: the checker given back, and no room still)
+    ASSERT_EQ(0u, st.textures_evicted); // (the switch: no room, which the checker's going would not make)
     for (f = 0; f < 3; f++) {
         frame();
         ASSERT_EQ(0u, differing(&lit));

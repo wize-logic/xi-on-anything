@@ -361,7 +361,7 @@ typedef struct WlD3d8DrawStats {
     // needed within D3D8_SCRATCH_IDLE_FRAMES, and it is at most twice that); arrayskeep: asks for a texture's room that left the arrays' region, or their lent
     // piece, where it was because the arrays were serving (wl_d3d8_set_arrays_keep: each a failed ask, memory's `failed`
     // and the draws' D3D8_UNS_MEMORY), and the times its bound gave them back after all
-    uint32_t scratch_deferred, scratch_kept;
+    uint32_t scratch_deferred, scratch_kept, scratch_heap; // scratch_heap: those had from the heap (memory.c)
     uint32_t vbc_region_kept, vbc_lend_kept, vbc_keep_ended;
     // (xi texfirst S0, 2026-11-23) the KB the textures' makes took (their copies, alpha planes and TLUTs) and the time
     // the makes took, guest faults while their bytes were read among it (microseconds); (S3) entries of the texture
@@ -434,6 +434,7 @@ typedef struct WlD3d8DrawStats {
     // device refuses on purpose, counted elsewhere: unsupported_*), counted once a draw;
     // the device's shadows of GX's lighting, material and TEV forgotten (wl_d3d8_forget_draw_state); textures made into
     // the overflow (wl_d3d8_set_texevict) and given back from it at a present (not drawn in that frame or the one before)
+    uint32_t tex_no_room; // textures drawn without for want of room, each try counted
     uint32_t tex_missing, state_forgets, tex_overflow_made, tex_overflow_freed;
     // (xi zone Z3, 2026-11-24) of the external draws, those run again (wl_d3d8_external_again: also in ext_draws and
     // ext_direct), of them with a texture set to another, and the runs refused by the reason (WL_D3D8_Z3_*); the runs that
@@ -1248,6 +1249,18 @@ typedef struct WlD3d8External {
     /* Borrow packed XYZ only when the box cannot bound attenuation. */
     const float *(*zone_positions)(void *owner, uint32_t *count);
     void *zone_owner;
+    // (xi gxcast) direct: a stage asked for the camera-space position (D3DTSS_TCI_CAMERASPACEPOSITION) with a transform to
+    // two numbers has GX make its coordinate from the position the vertex sends, the matrix taking object space
+    bool from_position;
+    // (xi shine) palette, unlit: stage 0 asked for the camera-space normal (D3DTSS_TCI_CAMERASPACENORMAL) with a
+    // transform to two numbers has GX make its coordinate from the bind normal. The shape is then 3 (PNMTXIDX, TEX0MTXIDX,
+    // the position's and normal's indices) and the lists load a 2x4 texture matrix beside each position matrix
+    // (wl_gx_direct_texture_matrix_array), which the caller makes: wl_d3d8_external_env's times its bone's normal matrix
+    bool from_normal;
+    // (xi mesh) lit by a light past 1, a vertex's colour may pass 1 at half: capped at the pixel then, not at the vertex
+    bool lit_about;
+    // (xi fxkeep) wl_d3d8_zgx_make for a state the caller keeps with its binds (wl_d3d8_fxkeep_binds)
+    bool kept;
 } WlD3d8External;
 // (xi brightvtx) a vertex's normal (three floats, the processor's own) and colour 0 (0xRRGGBBAA as the processor's
 // uint32_t, as WlD3d8External.color: the D3DCOLOR's bytes in GX's order)
@@ -1290,6 +1303,9 @@ uint32_t wl_d3d8_external_room_direct(WlD3d8Device *dev, uint32_t prim, uint32_t
 bool wl_d3d8_external_record_direct(WlD3d8Device *dev, const WlD3d8External *arrays, uint32_t prim, uint32_t count,
                                     void *memory, uint32_t bytes, struct WlGxDirectList *out);
 void wl_d3d8_external_send_direct(WlD3d8Device *dev, const WlD3d8External *arrays, uint32_t prim, uint32_t count);
+// (xi shimmer) While on, the draws that sample the target they draw into share one copy of its picture, made at the first
+// of them, not one each.
+void wl_d3d8_feedback_hold(WlD3d8Device *dev, bool on);
 // a short name of a refusal (WL_D3D8_EXT_*), for a log
 const char *wl_d3d8_ext_why_name(unsigned why);
 // (xi palskin) The palette draw begun (WlD3d8External.palette): its vertex's shape, 0 lit (PNMTXIDX, the position's,
@@ -1299,6 +1315,9 @@ const char *wl_d3d8_ext_why_name(unsigned why);
 // unlit) the draw loaded, which the caller's palette entries compose with; false none begun.
 int wl_d3d8_external_palette_shape(const WlD3d8Device *dev);
 bool wl_d3d8_external_matrices(const WlD3d8Device *dev, float pos[3][4], float nrm[3][3]);
+// (xi shine) shape 3's: (s, t) = tg (n, 1), n the camera-space normal, which wl_d3d8_external_matrices' nrm then gives
+// from the model's; false another shape
+bool wl_d3d8_external_env(const WlD3d8Device *dev, float tg[2][4]);
 // (tests) 0 none; else a bit each: 0 a palette draw's end forgets no matrix belief; 1 it forgets the position matrices'
 // alone (wl_gx_direct_forget_matrices: the lighting's normal matrix believed still what GX holds)
 extern uint32_t wl_d3d8_pal_mutation;
@@ -1763,6 +1782,7 @@ typedef struct WlD3d8ZgxMat {
     uint8_t bind, bind_alpha;  // stage 0's texture to map 0, its alpha map to map 4 (combine's)
     uint8_t has_tex, tex_kind; // stage 0 read, and its texture's kind the program was made for
     void *tex0;                // its texture (the device's: wl_d3d8_nui_bind's) as the derivation found it
+    void *tex1;                // (xi fxkeep) stage 1's, where the caller keeps the state (WlD3d8External.kept)
     uint32_t sampler[5];       // stage 0's ADDRESSU, ADDRESSV, MAGFILTER, MINFILTER, MIPFILTER as the draw gave them
     bool ortho;
     // the light set begin's light step made for the draw (lit): GX's lights, the material, the half and its test of another range
@@ -1785,6 +1805,17 @@ unsigned wl_d3d8_zgx_make(WlD3d8Device *dev, const WlD3d8External *x, WlD3d8ZgxM
 uint32_t wl_d3d8_zgx_strip_room(WlD3d8Device *dev, uint32_t tag, uint32_t n);
 bool wl_d3d8_zgx_strip_record(WlD3d8Device *dev, uint32_t tag, const uint32_t *words, uint32_t n,
                               void *memory, uint32_t bytes, WlGxDirectList *out);
+// (ownlight) A zone draw lit once by the processor and kept: the colours of `count` vertices (nine words each: x y z nx ny nz rgba
+// u v) written over by their light under the device's material and lighting states with these lights and this world, both in the
+// caller's space (false: the light depends on the eye). Then the list of them under an unlit recipe's tag, the words packed in
+// place (prim 4 a list, 5 a strip; room 0: none can be made).
+bool wl_d3d8_light_words(WlD3d8Device *dev, const WlD3d8Light *lights, uint32_t n, const float world[16], uint32_t *words,
+                         uint32_t count);
+// Every vertex through the general way (light.c light_vertex), as a check of the town's own.
+void wl_d3d8_set_light_words_old(bool on);
+uint32_t wl_d3d8_zgx_own_room(WlD3d8Device *dev, uint32_t tag, uint32_t prim, uint32_t n);
+bool wl_d3d8_zgx_own_record(WlD3d8Device *dev, uint32_t tag, uint32_t prim, uint32_t *words, uint32_t n, void *memory,
+                            uint32_t bytes, WlGxDirectList *out);
 // Approximation uses a different half for rendering; a CPU-lit strip leaves the following draw with half off.
 void wl_d3d8_zgx_market_committed(WlD3d8Device *dev);
 // (zonegx 2) a light set made alone for the device's lights now and world-view wv: m's light set's fields (lit .. material) as
@@ -1795,6 +1826,9 @@ unsigned wl_d3d8_zgx_lmake(WlD3d8Device *dev, const WlD3d8External *x, const flo
 bool wl_d3d8_zgx_class(WlD3d8Device *dev, const float wv[16], uint32_t zbias, bool lit_eye, WlD3d8ZgxClass *c);
 /* The caller supplies the normal matrix for this instance. */
 void wl_d3d8_zgx_send_lights(const WlGxDirectLighting *lighting);
+// (xi fxkeep) an unlit draw's state kept by the caller and sent again: what it needs beside the material, and its place
+void wl_d3d8_fxkeep_state(const WlD3d8Device *dev, float fog[3], uint32_t *color, uint32_t *zbias);
+bool wl_d3d8_fxkeep_place(WlD3d8Device *dev, const float wv[16], uint32_t zbias, WlD3d8ZgxClass *c);
 // the material's lights sent with the class's normal matrix (the normal matrix alone where GX holds the rest)
 void wl_d3d8_zgx_lights(const WlD3d8ZgxMat *m, const WlD3d8ZgxClass *c, bool eye);
 // the fog fog_apply would send for the material, the class and the draw's values
@@ -1823,6 +1857,13 @@ bool wl_d3d8_zgx_bind_keep(WlD3d8Device *dev, void *texture, uint8_t bind, uint8
 // the kept bind sent as the lookup and wl_d3d8_nui_bind would send it (the touch first: its copy the same, the write watch asked,
 // its use stamped; stage 0's LOD bias the same); false: nothing sent, the caller's lookup and bind
 bool wl_d3d8_zgx_bind_send(WlD3d8Device *dev, const WlD3d8ZgxBind *b);
+// (xi fxkeep) the binds of a kept state's two stages, paletted ones too: made after its wl_d3d8_zgx_make, sent before each draw
+// (false: a texture made again or given back since)
+typedef struct WlD3d8FxBinds {
+    WlD3d8ZgxBind b[2]; // a stage each
+} WlD3d8FxBinds;
+bool wl_d3d8_fxkeep_binds(WlD3d8Device *dev, const WlD3d8ZgxMat *m, WlD3d8FxBinds *out);
+bool wl_d3d8_fxkeep_bind(WlD3d8Device *dev, const WlD3d8FxBinds *k);
 // (zonegx 3) the normal rows wl_d3d8_zgx_lights sends for class c (eye: the material's eye form)
 void wl_d3d8_zgx_normal_rows(const WlD3d8ZgxClass *c, bool eye, float out[3][3]);
 // (zonegx 3) a class kept across instances and frames: the device inputs it is made under besides its world-view, z bias and eye

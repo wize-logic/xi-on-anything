@@ -1152,6 +1152,19 @@ static void primitive(WlGxRules *r, const WlGxCmd *c, uint32_t at) {
 
 // ---- the feed ------------------------------------------------------------------------------------------------
 
+static void follow_list(WlGxRules *r, const WlGxCmd *c, uint32_t address) {
+    const uint8_t *p = r->list != NULL ? r->list(c->reg, c->value) : NULL;
+
+    if (p == NULL) {
+        r->calls++;
+        return;
+    }
+    r->lists++;
+    wl_gx_rules_feed(r, p, c->value, c->reg);
+    r->skip = 0; // (a list ends where its call says)
+    r->address = address;
+}
+
 uint32_t wl_gx_rules_feed(WlGxRules *r, const uint8_t *b, uint32_t n, uint32_t address) {
     uint32_t at = 0, got, bit;
     WlGxCmd c;
@@ -1219,7 +1232,7 @@ uint32_t wl_gx_rules_feed(WlGxRules *r, const uint8_t *b, uint32_t n, uint32_t a
             }
             break;
         case WL_GX_CMD_INVAL_VC: r->frame_vtx_inval = true; break;
-        case WL_GX_CMD_CALL: r->calls++; break; // (a display list: not followed)
+        case WL_GX_CMD_CALL: follow_list(r, &c, address); break;
         case WL_GX_CMD_PRIMITIVE: primitive(r, &c, at); break;
         default: break;
         }

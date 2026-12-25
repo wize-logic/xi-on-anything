@@ -30,6 +30,8 @@ typedef struct WlHostGxDirect {
     uint16_t sphere_set;
     uint8_t sphere_rows[WL_GX_DIRECT_SPHERE_ROWS];
     float sphere[WL_GX_DIRECT_SPHERE_ROWS][3][4];
+    // (xi shine) the texture matrices a list loaded by index (GX_TEXMTX0 + 3 k), a texcoords_normal_plain layout's
+    float texture_matrix[WL_GX_DIRECT_MATRICES][2][4];
     struct {
         bool set;
         uint8_t source; // WlGxDirectTexSource

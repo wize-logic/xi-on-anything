@@ -113,6 +113,9 @@ void wl_gx_wii_raw_call(const void *list, uint32_t bytes) {
     // libogc's GX_CallDispList: its lazy state flushed first (whatever the draw before owed: the copies of that state, the
     // list's own then written over them), then 0x40, the list's physical address and size
     GX_CallDispList((void *)(uintptr_t)list, bytes);
+#ifndef WL_GX_STUB
+    wl_gx_wii_rules_list(list, bytes);
+#endif
     wl_gx_shadow_fifo(WL_GX_FIFO_STATE, 9u);
     wl_gx_wii_note_commands();
     // The shadows the list wrote behind forgotten, the TEV's applied orders FIRST (tev.h's wl_tev_raw_forget: "so that the

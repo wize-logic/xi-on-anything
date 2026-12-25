@@ -81,6 +81,8 @@ typedef struct D3d8Target {
 typedef struct D3d8Ext {
     // render targets
     D3d8Target targets[D3D8_TARGETS];
+    // (xi shimmer) wl_d3d8_feedback_hold: 1 the next draw that samples the target drawn into copies its picture out, 2 it did
+    uint8_t feedback;
     int current;           // the surface drawn into: 0 the back buffer, else targets[current - 1]
     int owner;             // the one that has GX's EFB (wl_gx_target_use), the same numbering
     bool saved;            // the back buffer's own below are kept (cfg.width/height and narrow are the surface's)
@@ -113,6 +115,12 @@ typedef struct D3d8Ext {
     // (xi palskin) an external draw of the matrix palette is laying out its vertices (draw.c begin, around
     // d3d8_ff_words_layout): the layout's matrix_index is set, not cleared
     bool pal_layout;
+    // (xi gxcast) WlD3d8External.from_position, of the external draw being begun (draw.c, around d3d8_ff_cached)
+    bool from_position;
+    // (xi shine) a palette draw being begun may take its coordinate from the normal; env_on: it does, by env_tg
+    bool from_normal, env_on;
+    bool lit_about; // (xi mesh: WlD3d8External.lit_about, around d3d8_ff_known)
+    float env_tg[2][4];
     // a volume's slice by the draw's mean r (texture_cube.c)
     float r_sum[4];
     uint32_t r_count[4];

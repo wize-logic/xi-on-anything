@@ -69,9 +69,9 @@ static bool g_lighting_known;
 static float g_position_belief[3][4];
 static bool g_lighting_nrm_lost;
 // (xi palskin, wl_gx_direct_matrix_arrays) the arrays GX's indexed matrix loads read (CP arrays 12, 13)
-static const void *g_mtx_array[2];
+static const void *g_mtx_array[3]; // (and 14, wl_gx_direct_texture_matrix_array)
 static bool g_current_lost; // (xi P3 step 3: wl_gx_direct_current_lost_get, the console layout's belief)
-static uint32_t g_mtx_stride[2];
+static uint32_t g_mtx_stride[3];
 static uint32_t g_lighting_loads; // (dynarms: wl_gx_direct_load_counts)
 // a renderer's own vertex formats: the sizes set, and the descriptor a test gives
 static uint8_t g_format_bytes[8][WL_GX_VA_ATTRIBUTES];
@@ -165,6 +165,10 @@ void wl_gx_direct_set_xf_flush(bool on) {
 
 void wl_gx_direct_fifo_verify(uint32_t every) {
     (void)every; // (the console's: gx_direct.h)
+}
+
+void wl_gx_direct_rules(bool on) {
+    (void)on;
 }
 
 // (the Wii's bisection switches: kept, and nothing on the host left out for them)
@@ -601,6 +605,7 @@ static void vertex_take(const WlGxDirectVertex *vertex) {
 // (wii/gx_direct_wii.c: a 16-bit index for an indexed attribute; floats; colours RGBA8), and
 // whether the layout is one that layer can describe at all
 static uint32_t wire_bytes(const WlGxDirectLayout *layout, bool *describable, uint32_t *indexes) {
+    const bool normal = layout->lit || layout->texcoords_normal_plain;
     uint32_t bytes = 0;
     unsigned n, projected = 0;
 
@@ -616,15 +621,15 @@ static uint32_t wire_bytes(const WlGxDirectLayout *layout, bool *describable, ui
     // (a lit layout's normal and the projected coordinates: no more than the normal, binormal and
     // tangent hold, at one index when indexed; a sphere map's a projected one)
     *describable = (layout->texcoords_sphere & (uint8_t)~layout->texcoords_projected) == 0 &&
-                   projected + (layout->lit ? 1u : 0u) <= WL_GX_DIRECT_PROJECTED;
-    projected += layout->lit && projected != 0 ? 1u : 0u;
+                   projected + (normal ? 1u : 0u) <= WL_GX_DIRECT_PROJECTED;
+    projected += normal && projected != 0 ? 1u : 0u;
     if (projected != 0u && WL_WIRE_INDEXED(WL_GX_DIRECT_ARRAY_NORMAL)) {
         bytes += 2u;
     } else if (projected == 1u) {
         bytes += 12u;
     } else if (projected > 1u) {
         bytes += 36u;
-    } else if (layout->lit) {
+    } else if (normal) {
         bytes += WL_WIRE_INDEXED(WL_GX_DIRECT_ARRAY_NORMAL) ? 2u : 12u;
     }
     for (n = 0; n < layout->colors && n < 2u; n++) {
@@ -1137,13 +1142,13 @@ static void vertex_index_take_at(const uint16_t *at, uint16_t index, const uint3
             memcpy(&v.position[n], &words[i++], sizeof(float));
         }
     }
-    if ((s.layout.lit || s.layout.texcoords_projected) && (s.layout.indexed & (1u << WL_GX_DIRECT_ARRAY_NORMAL))) {
+    if ((s.layout.lit || s.layout.texcoords_normal_plain || s.layout.texcoords_projected) && (s.layout.indexed & (1u << WL_GX_DIRECT_ARRAY_NORMAL))) {
         // (the normal, or the normal, binormal and tangent, at one index: a lit layout's normal first,
         // then each projected coordinate's s, t, q)
         if ((e = element(WL_GX_DIRECT_ARRAY_NORMAL, INDEX_OF(WL_GX_DIRECT_ARRAY_NORMAL))) != NULL) {
             unsigned k = 0;
 
-            if (s.layout.lit) {
+            if (s.layout.lit || s.layout.texcoords_normal_plain) {
                 for (k = 0; k < 3u; k++) {
                     v.normal[k] = element_float(WL_GX_DIRECT_ARRAY_NORMAL, e, k);
                 }
@@ -1370,6 +1375,14 @@ void wl_gx_direct_matrix_arrays(const void *pos, uint32_t pos_stride, const void
     g_mtx_array[1] = nrm, g_mtx_stride[1] = nrm_stride;
     wl_gx_shadow_fifo(WL_GX_FIFO_STATE, 12u);
     wl_gx_direct_arrays_changed();
+}
+
+void wl_gx_direct_texture_matrix_array(const void *tex, uint32_t stride) {
+    if (g_in_primitive || tex == NULL || stride > 255u) {
+        return;
+    }
+    g_mtx_array[2] = tex, g_mtx_stride[2] = stride;
+    wl_gx_shadow_fifo(WL_GX_FIFO_STATE, 6u);
 }
 
 void wl_gx_direct_matrices_forget(void) {
@@ -2009,12 +2022,13 @@ static void list_play(const uint8_t *p, uint32_t bytes) {
         if (op == 0) {
             continue; // (GX_NOP)
         }
-        if (op == 0x20u || op == 0x28u) {
+        if (op == 0x20u || op == 0x28u || op == 0x30u) {
             // (xi palskin) an indexed matrix load (GX.pdf Appendix C, Table C-1: LOAD_INDX_A, LOAD_INDX_B): 32 bits of the
             // element's index << 16 | (words - 1) << 12 | the XF address, from CP array 12 (position matrices) or 13
             // (normal matrices) as wl_gx_direct_matrix_arrays set them: a position matrix's 12 words to XF 12 k (GX_PNMTX0
             // + 3 k), a normal matrix's 9 to XF 0x400 + 9 k. GX's matrix memory takes them, behind the layer's beliefs
-            const unsigned a = op == 0x28u ? 1u : 0u;
+            // (xi shine: LOAD_INDX_C, a 2x4 texture matrix's 8 words from array 14 to XF 120 + 12 k)
+            const unsigned a = (op - 0x20u) >> 3;
             uint32_t w, idx, words, addr, slot = 0;
             const float *src;
 
@@ -2045,6 +2059,9 @@ static void list_play(const uint8_t *p, uint32_t bytes) {
                     dst[k / 3u][k % 3u] = src[k];
                 }
                 s.normals_set |= slot != 0 ? (uint16_t)(1u << slot) : 0u;
+            } else if (a == 2 && words == 8u && addr >= 120u && addr % 12u == 0 &&
+                       (slot = addr / 12u - 10u) < WL_GX_DIRECT_MATRICES) {
+                memcpy(s.texture_matrix[slot], src, sizeof s.texture_matrix[slot]);
             } else {
                 if (list_bad++ == 0) {
                     WL_LOG_E("GXDIRECT", "display list: an indexed matrix load of %u words to XF %03x, not a matrix slot's",

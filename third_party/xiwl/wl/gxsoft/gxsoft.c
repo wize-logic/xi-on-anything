@@ -743,6 +743,15 @@ static void vertex_transform(const Plan *plan, const WlGxDirectVertex *v, float 
         a[A_TQ + n] = 1.0f;
         if (n >= plan->texgens) {
             t[0] = t[1] = 0.0f;
+        } else if (plan->st->layout.matrix_index && (plan->st->layout.texcoords_normal_plain & (1u << n))) {
+            const unsigned k = v->texmatrix / 3u - 10u;
+            unsigned r;
+
+            for (r = 0; r < 2u; r++) {
+                const float *m = plan->st->texture_matrix[k < WL_GX_DIRECT_MATRICES ? k : 0u][r];
+
+                t[r] = m[0] * v->normal[0] + m[1] * v->normal[1] + m[2] * v->normal[2] + m[3];
+            }
         } else if (plan->st->layout.matrix_index && (plan->st->layout.texcoords_normal_sphere & (1u << n))) {
             // (approxskin: a sphere map's from the normal as sent through the texture matrix the vertex chose,
             // normalized, halved and moved by 1/2; a row no matrix was loaded at: the disc's centre)

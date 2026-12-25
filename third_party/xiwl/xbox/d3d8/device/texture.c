@@ -315,7 +315,8 @@ enum { ROOM_FIXED = 0xFFFFFFFFu, ROOM_LIVE = 1u << 24 };
 
 // (xi texfirst S7a: `spare`, the reserve at a present: the frame's own textures and the pieces GX has yet to pass cannot
 // go, so that the room made is free at once and none of the frame's is made again for it)
-static bool evict_room(WlD3d8Device *dev, uint32_t bytes, bool spare) {
+// never (or NULL): no set of textures given back makes the room, so none need go.
+static bool evict_room(WlD3d8Device *dev, uint32_t bytes, bool spare, bool *never) {
     // (each piece's cost and texture: the device's alone, as its arena is; made at each ask that found no room)
     static uint32_t cost[D3D8_ARENA_BLOCKS];
     static uint16_t owner[D3D8_ARENA_BLOCKS];
@@ -325,6 +326,9 @@ static bool evict_room(WlD3d8Device *dev, uint32_t bytes, bool spare) {
     uint64_t best = UINT64_MAX;
     uint32_t bi = 0, bj = 0, gone = 0;
 
+    if (never != NULL) {
+        *never = !g_evictroom_old && a->base != NULL && n > a->bytes;
+    }
     if (g_evictroom_old || a->base == NULL || bytes == 0 || n < bytes || n > a->bytes || a->count > D3D8_ARENA_BLOCKS) {
         return false;
     }
@@ -374,6 +378,9 @@ static bool evict_room(WlD3d8Device *dev, uint32_t bytes, bool spare) {
             sum += cost[j];
         }
     }
+    if (never != NULL) {
+        *never = best == UINT64_MAX;
+    }
     if (best == UINT64_MAX || best == 0) {
         return false; // (none, or only pieces GX has yet to pass: the least recently used then)
     }
@@ -404,8 +411,8 @@ static bool evict_room(WlD3d8Device *dev, uint32_t bytes, bool spare) {
     return gone != 0;
 }
 
-bool d3d8_textures_evict_room(WlD3d8Device *dev, uint32_t bytes) {
-    return evict_room(dev, bytes, false);
+bool d3d8_textures_evict_room(WlD3d8Device *dev, uint32_t bytes, bool *never) {
+    return evict_room(dev, bytes, false, never);
 }
 
 // xi texfirst S7a: in the crowd every make gave back a texture for room mid-frame, and when only pieces GX had yet to
@@ -426,7 +433,7 @@ void d3d8_textures_reserve(WlD3d8Device *dev) {
     for (k = 0; k < 4u && largest < want; k++) {
         uint32_t was = largest;
 
-        if (!evict_room(dev, want, true)) {
+        if (!evict_room(dev, want, true, NULL)) {
             break;
         }
         // (the copies given back retired, not freed: the frame's end did not find GX past the frames before, its wait
@@ -1179,6 +1186,11 @@ D3d8Texture *d3d8_texture(WlD3d8Device *dev, uint32_t stage) {
         } else {
             t->retry_frame = 0u;
         }
+        if (t->no_room && (dev->dstats.tex_no_room++ < 16u || dev->dstats.tex_no_room % 64u == 0)) {
+            WL_LOG_W(D3D8_TAG, "texture %08X (format %08X, size %08X, %u KB) found no room: drawn without (%u so far)",
+                     (unsigned)im->data_va, (unsigned)im->format, (unsigned)im->size, (unsigned)(t->data_bytes >> 10),
+                     (unsigned)dev->dstats.tex_no_room);
+        }
         return NULL;
     }
     t->valid = true;
@@ -1482,6 +1494,20 @@ void d3d8_texture_bind_given(WlD3d8Device *dev, uint32_t map, const WlGxTexObj *
     }
     wl_gx_direct_texture(map, obj, s, NULL);
     bind_note(dev, map, obj, tss, known, 0u, 0u);
+}
+
+// (xi fxkeep) bind_c8's kept way, the stage's states and sampler given
+void d3d8_texture_bind_given_c8(WlD3d8Device *dev, uint32_t stage, const D3d8Texture *t, const uint32_t tss[6], bool known,
+                                const WlGxSampler *s) {
+    WlGxTexObj obj;
+
+    if (bind_held(dev, stage, &t->obj, tss, known, t->tlut.key, (uint8_t)stage)) {
+        dev->dstats.binds_held++;
+        return;
+    }
+    c8_object_kept(dev, t, stage, s, &obj);
+    wl_gx_direct_texture(stage, &obj, s, &t->tlut);
+    bind_note(dev, stage, &t->obj, tss, known, t->tlut.key, (uint8_t)stage);
 }
 
 // ---- xi texfirst S0: the census (wl_d3d8_texture_census) ----------------------------------------------------------

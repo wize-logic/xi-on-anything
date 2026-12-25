@@ -34,7 +34,7 @@ typedef struct D3d8StateKey {
     uint32_t mode;   // (bit 0: a pixel shader's, never now), the vertex's fog, the specular sum, revsub << 3,
                      // D3D8_KEY_HALF
     uint32_t tex;    // byte n: stage n's texture: there, its contents, a DXT3/5 alpha map, a cube map
-    uint32_t factor; // TEXTUREFACTOR (the fixed function's)
+    uint32_t factor; // always 0: a kept program is given each draw's TEXTUREFACTOR (state_factor)
     uint32_t fog;    // FOGCOLOR (with the vertex's fog)
     uint32_t w[D3D8_KEY_WORDS]; // each stage's operations and arguments (STATE_TSS), the rest 0
 } D3d8StateKey;
@@ -261,7 +261,7 @@ static uint32_t state_key(const WlD3d8Device *dev, bool vertex_fog, uint32_t rev
               (combine_half(dev) ? (uint32_t)D3D8_KEY_HALF : 0u);
     k->tex = state_textures(tex, read);
     *read_out = read;
-    k->factor = rs[WL_D3D8_RS_TEXTUREFACTOR];
+    k->factor = 0u;
     k->fog = vertex_fog ? rs[WL_D3D8_RS_FOGCOLOR] : 0u;
     for (i = 0; i < sizeof *k / sizeof(uint32_t); i++) {
         h = (h ^ w[i]) * 16777619u;
@@ -294,7 +294,7 @@ static uint32_t state_key3(const WlD3d8Device *dev, bool vertex_fog, uint32_t re
     k->mode = (uint32_t)vertex_fog << 1 | (uint32_t)(rs[WL_D3D8_RS_SPECULARENABLE] != 0) << 2 | revsub << 3 |
               (combine_half(dev) ? (uint32_t)D3D8_KEY_HALF : 0u);
     k->tex = state_textures(tex, read);
-    k->factor = rs[WL_D3D8_RS_TEXTUREFACTOR];
+    k->factor = 0u;
     k->fog = vertex_fog ? rs[WL_D3D8_RS_FOGCOLOR] : 0u;
     h = (h ^ k->mode) * 16777619u;
     h = (h ^ k->tex) * 16777619u;
@@ -923,6 +923,21 @@ static void state_replay(WlD3d8Device *dev, const D3d8StateEntry *e, D3d8Texture
     }
 }
 
+// The draw's texture factor put in the kept program found for it. The factor is a register's value alone, so programs
+// that differ in it are one: FFXI's lights and effects move it at every draw, and keyed by it each made a program anew
+// (about 170 a frame by San d'Oria's Christmas trees). The apply sends the register when GX holds another value.
+static void state_factor(WlD3d8Device *dev, D3d8StateEntry *e) {
+    const uint32_t tf = d3d8_gx_rgba(dev->rs[WL_D3D8_RS_TEXTUREFACTOR]);
+
+    if ((e->tev.preload_mask & (1u << WL_TEV_REG2)) == 0 || e->tev.preload[WL_TEV_REG2] == tf) {
+        return;
+    }
+    e->tev.preload[WL_TEV_REG2] = tf;
+    if (dev->tev_last == &e->tev) {
+        dev->tev_last = NULL; // (GX holds this program with the factor of the draw before)
+    }
+}
+
 bool d3d8_combine(WlD3d8Device *dev, bool vertex_fog, D3d8Combine *out) {
     D3d8Texture *tex[D3D8_STAGES];
     D3d8StateCache *c = NULL;
@@ -989,6 +1004,7 @@ bool d3d8_combine(WlD3d8Device *dev, bool vertex_fog, D3d8Combine *out) {
     c->last_revsub = (uint8_t)revsub;
     if (e != NULL) {
         e->stamp = c->clock;
+        state_factor(dev, e);
         state_replay(dev, e, tex, out);
         dev->dstats.state_found++;
     } else {
