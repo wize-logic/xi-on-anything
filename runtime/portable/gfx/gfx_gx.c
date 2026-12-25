@@ -109,6 +109,7 @@ struct GfxBuf {
 	 * last upload
 	 */
 	uint32_t va, written_at;
+	uint32_t frame; /* the frame of its last upload */
 };
 
 struct GfxTex {
@@ -1005,12 +1006,16 @@ int gfx_init(void *sdl_window, int vsync)
 		/* (applied at the first present) */
 		wl_d3d8_set_texcache(n ? (uint32_t)strtoul(n, NULL, 10) : 512u);
 	}
-	if (env_on("FFXI_GX_VERIFY"))
-		/*
-		 * (xiwl's check of the FIFO's bytes against GX's rules: its
-		 * findings in the log)
-		 */
-		wl_gx_direct_fifo_verify(1);
+	/*
+	 * xiwl's check of the FIFO's bytes against GX's rules: its findings in
+	 * the log. 2: the rules alone, the display lists followed
+	 */
+	if (env_on("FFXI_GX_VERIFY")) {
+		if (atoi(getenv("FFXI_GX_VERIFY")) == 2)
+			wl_gx_direct_rules(true);
+		else
+			wl_gx_direct_fifo_verify(1);
+	}
 	{
 		/*
 		 * texevict and its overflow; charsresend read at its first use
@@ -1164,6 +1169,7 @@ void gfx_buf_upload(GfxBuf *b, const void *data, uint32_t size)
 			bufs_put(b, va);
 	}
 	b->written_at = ++g_clock;
+	b->frame = (uint32_t)g_frames_total;
 }
 
 /* --- textures */
@@ -2031,6 +2037,28 @@ static void set_raster(const GfxDraw *d)
 	}
 }
 
+/* the packet's light as the device's */
+static void light_of(WlD3d8Light *l, uint32_t type, const GfxLight *g)
+{
+	memset(l, 0, sizeof(*l));
+	l->type = type;
+	memcpy(l->diffuse, g->diffuse, 16);
+	memcpy(l->specular, g->specular, 16);
+	memcpy(l->ambient, g->ambient, 16);
+	for (int c = 0; c < 3; ++c) {
+		l->position[c] = g->pos[c];
+		/* (the packet's points toward the light) */
+		l->direction[c] = -g->dir[c];
+	}
+	l->range = g->pos[3];
+	l->falloff = g->dir[3];
+	l->attenuation0 = g->att[0];
+	l->attenuation1 = g->att[1];
+	l->attenuation2 = g->att[2];
+	l->theta = 2.0f * acosf(fminf(fmaxf(g->spot[0], -1.0f), 1.0f));
+	l->phi = 2.0f * acosf(fminf(fmaxf(g->spot[1], -1.0f), 1.0f));
+}
+
 static void set_lighting(const GfxDraw *d)
 {
 	const GfxVsKey *k = &d->vs;
@@ -2086,24 +2114,7 @@ static void set_lighting(const GfxDraw *d)
 		const GfxLight *g = &u->light[i];
 		WlD3d8Light l;
 
-		memset(&l, 0, sizeof(l));
-		l.type = k->light_type[i];
-		memcpy(l.diffuse, g->diffuse, 16),
-			memcpy(l.specular, g->specular, 16),
-			memcpy(l.ambient, g->ambient, 16);
-		for (int c = 0; c < 3; ++c)
-			/* (the packet's points toward the light) */
-			l.position[c] = g->pos[c], l.direction[c] = -g->dir[c];
-		l.range = g->pos[3];
-		l.falloff = g->dir[3];
-		l.attenuation0 = g->att[0], l.attenuation1 = g->att[1],
-		l.attenuation2 = g->att[2];
-		l.theta = 2.0f * acosf(g->spot[0] > 1  ? 1 :
-				       g->spot[0] < -1 ? -1 :
-							 g->spot[0]);
-		l.phi = 2.0f * acosf(g->spot[1] > 1  ? 1 :
-				     g->spot[1] < -1 ? -1 :
-						       g->spot[1]);
+		light_of(&l, k->light_type[i], g);
 		wl_d3d8_set_light(g_dev, i, &l);
 		wl_d3d8_light_enable(g_dev, i, 1);
 		L.light[i] = *g;
@@ -2412,6 +2423,7 @@ static struct {
 } g_nst;
 static int g_native_gather = -1;
 static const uint32_t *g_native_last_pos;
+#include "gfx_gx_occl.h"
 #include "gfx_gx_zone.h"
 static struct GxZoneStats g_zst;
 /*
@@ -3375,6 +3387,7 @@ static int zone4_churn_text(char *out, size_t size)
  * console's, are not built: wii/xiwl's wl_gx_raw_filter_indexed is the filter
  * they need). The lever charslist: 1 counting, 0 not; armed at boot.
  */
+#include "gfx_gx_own.h"
 #include "gfx_gx_charslist.h"
 #include "gfx_gx_palskin.h"
 static struct Charslist *g_cl;
@@ -3579,28 +3592,86 @@ static uint32_t *native_indices(const GfxDraw *d, uint32_t n, uint32_t *lo,
 }
 
 /*
+ * The fallback's copies come from the frame's chunks, which are never given
+ * back. A crowd's shine once took all of MEM2 this way, so past the first few
+ * a new chunk needs room. A draw without a copy is left out and counted.
+ */
+#define FALLBACK_CHUNKS 3u
+#define FALLBACK_FLOOR (2048u * 1024u)
+static uint8_t *fallback_take(uint32_t bytes)
+{
+	const uint32_t b = (bytes + 31u) & ~31u;
+	const uint32_t c = g_scratch_chunk + (g_scratch_at + b > SCRATCH_CHUNK);
+
+	if (c >= FALLBACK_CHUNKS && c < SCRATCH_CHUNKS && !g_scratch[c] &&
+	    heap_room_now() < FALLBACK_FLOOR)
+		return NULL;
+	return scratch(bytes);
+}
+
+/*
+ * The meshes last copied: one is many draws in a row, and a mirrored one's
+ * halves take turns. Forgotten with the frame's chunks.
+ */
+static struct FallbackMesh {
+	const uint32_t *pos, *nrm, *tex;
+	uint32_t n;
+	uint8_t *v;
+} g_fb[2];
+static uint32_t g_fb_next;
+
+/* where vertex lo of x is, copied with the rest of its mesh */
+static uint8_t *fallback_verts(const struct GfxNative *x, uint32_t lo,
+			       uint32_t hi)
+{
+	struct FallbackMesh *f;
+
+	if (hi >= x->nverts || x->nverts * 32 > SCRATCH_CHUNK) {
+		uint8_t *v = fallback_take((hi - lo + 1) * 32);
+
+		if (v)
+			gfx_native_guest(x->pos, x->nrm, x->tex, lo, hi, v);
+		return v;
+	}
+	for (f = g_fb; f < g_fb + 2; ++f)
+		if (f->v && f->pos == x->pos && f->nrm == x->nrm &&
+		    f->tex == x->tex && f->n == x->nverts)
+			return f->v + lo * 32;
+	f = &g_fb[g_fb_next++ & 1];
+	f->v = fallback_take(x->nverts * 32);
+	if (!f->v)
+		return NULL;
+	f->pos = x->pos;
+	f->nrm = x->nrm;
+	f->tex = x->tex;
+	f->n = x->nverts;
+	gfx_native_guest(x->pos, x->nrm, x->tex, 0, x->nverts - 1, f->v);
+	return f->v + lo * 32;
+}
+
+/*
  * the fallback: the vertices lo..hi as the guest's (XYZ | NORMAL | TEX1,
  * little-endian floats), the packet's indices less lo; the device lights them
  * on the processor as the old path's draw of that range
  */
-static void native_fallback(const GfxDraw *d, uint32_t n, uint32_t prim,
-			    const uint32_t *idx, uint32_t lo, uint32_t hi)
+static void native_fallback(const struct GfxNative *x, uint32_t n,
+			    uint32_t prim, const uint32_t *idx, uint32_t lo,
+			    uint32_t hi)
 {
-	const struct GfxNative *x = d->native;
-	uint32_t vbytes = (hi - lo + 1) * 32;
-	uint8_t *s = scratch(vbytes + n * 2);
+	uint8_t *v = fallback_verts(x, lo, hi);
+	uint8_t *i = v ? fallback_take(n * 2) : NULL;
 
-	if (!s) {
+	if (!i) {
 		/* (not drawn: counted, the "[gx] chars" line) */
 		g_nst.no_scratch++;
 		return;
 	}
-	gfx_native_guest(x->pos, x->nrm, x->tex, lo, hi, idx, n, s, s + vbytes);
+	gfx_native_guest_idx(idx, n, lo, i);
 	wl_d3d8_set_vertex_shader(g_dev, NULL);
 	wl_d3d8_set_fvf(g_dev, 0x112u); /* XYZ | NORMAL | TEX1 */
 	wl_d3d8_set_base_vertex(g_dev, 0);
-	wl_d3d8_draw_indexed_vertices_up(g_dev, prim, n, va_of(s + vbytes),
-					 va_of(s), 32);
+	wl_d3d8_draw_indexed_vertices_up(g_dev, prim, n, va_of(i), va_of(v),
+					 32);
 	g_nst.fallback++;
 }
 
@@ -4669,21 +4740,10 @@ static void native_fallback_x(const struct GfxNative *x, uint32_t n,
 			      uint32_t prim, const uint32_t *idx, uint32_t lo,
 			      uint32_t hi)
 {
-	uint32_t vbytes = (hi - lo + 1) * 32;
-	uint8_t *s = scratch(vbytes + n * 2);
+	const uint64_t was = g_nst.fallback;
 
-	if (!s) {
-		g_nst.no_scratch++;
-		return;
-	}
-	gfx_native_guest(x->pos, x->nrm, x->tex, lo, hi, idx, n, s, s + vbytes);
-	wl_d3d8_set_vertex_shader(g_dev, NULL);
-	wl_d3d8_set_fvf(g_dev, 0x112u); /* XYZ | NORMAL | TEX1 */
-	wl_d3d8_set_base_vertex(g_dev, 0);
-	wl_d3d8_draw_indexed_vertices_up(g_dev, prim, n, va_of(s + vbytes),
-					 va_of(s), 32);
-	g_nst.fallback++;
-	g_nbst.fallback_ops++;
+	native_fallback(x, n, prim, idx, lo, hi);
+	g_nbst.fallback_ops += g_nst.fallback - was;
 }
 
 static void native_ext_of(const struct GfxNative *x, WlD3d8External *e)
@@ -4854,6 +4914,7 @@ static void chr_trace(const GfxDraw *d, const char *kind, const char *path,
 
 static void native_group_body(const GfxDraw *d, WlD3d8VertexShader *decl);
 static void native_group_body_x(const GfxDraw *d, WlD3d8VertexShader *decl);
+static uint32_t g_cpk_fast; /* FFXI_GX_CHARS_FAST (d3d8.h D3D8_CHARS_*) */
 /*
  * the key of a group's record: the packet's fields the state set reads
  * (zone4_key's recipe over the GfxDraw, the charslist key's: the values a group
@@ -4882,7 +4943,12 @@ static uint64_t cpkt_key(const GfxDraw *d, int halves, int pal)
 			z4h_u32(&h, t->im.key), z4h_u32(&h, t->w),
 				z4h_u32(&h, t->h), z4h_u32(&h, t->linear);
 		z4h_put(&h, &d->samp[i], sizeof(d->samp[i]));
-		if (d->vs.ttf[i] & 0x7F)
+		/* (a reflection cube is not sampled: d3d8.h D3D8_CHARS_CUBE) */
+		const int cube = pal && i == 1 && k->st[i].tex == 2 &&
+				 d->vs.tci[i] == 0x31 && d->vs.ttf[i] == 3 &&
+				 (g_cpk_fast & D3D8_CHARS_CUBE);
+
+		if ((d->vs.ttf[i] & 0x7F) && !cube)
 			z4h_put(&h, d->u.texm[i], 64);
 	}
 	z4h_u32(&h, d->cull), z4h_u32(&h, (uint32_t)d->zbias),
@@ -4951,6 +5017,30 @@ static void native_group(const GfxDraw *d, WlD3d8VertexShader *decl)
 	chr_trace(d, "grp", g_grp_path, devdraw, g_grp_gathered, g_grp_list, 0);
 }
 
+/*
+ * The draw's point lights as one light each for the model in box (camera space
+ * through its world-view), until the next draw sets its own. Returns how many.
+ */
+static int relight(void *ctx, const float box[6])
+{
+	const GfxDraw *d = (const GfxDraw *)ctx;
+	int n = 0;
+
+	for (uint32_t i = 0; box && i < d->vs.nlights && i < GFX_NLIGHTS; ++i) {
+		if (d->vs.light_type[i] != 1)
+			continue;
+		WlD3d8Light l;
+
+		light_of(&l, 1, &d->u.light[i]);
+		palskin_lamp(&l, d->u.wv, box);
+		wl_d3d8_set_light(g_dev, i, &l);
+		/* the device's light is not the draw's: set again next time */
+		L.light_type[i] = 0;
+		++n;
+	}
+	return n;
+}
+
 static void native_group_body_x(const GfxDraw *d, WlD3d8VertexShader *decl)
 {
 	const struct GfxNative *x = d->native;
@@ -4994,19 +5084,26 @@ static void native_group_body_x(const GfxDraw *d, WlD3d8VertexShader *decl)
 		if (g_cl_on)
 			charslist_group(d, x);
 		int skinned = 0;
-		const int cp = g_cpk && (g_cpk->pend || g_cpk->dry_want);
+		/*
+		 * No record under a point light: its light set is made for this
+		 * model's box (relight), and a record serves other models too.
+		 */
+		const int cp = g_cpk && !point &&
+			       (g_cpk->pend || g_cpk->dry_want);
 
-		if (g_cpk && g_cpk->pend)
+		if (cp && g_cpk->pend)
 			cpkt_begin(g_cpk, g_dev,
 				   cpkt_need_key(g_cpk) ?
 					   cpkt_key(d, (int)halves, 1) :
 					   0);
 		const struct PalskinHook hk = { cpkt_pal_hook,
 						(void *)(uintptr_t)d };
+		const struct PalskinRelight rl = { relight,
+						   (void *)(uintptr_t)d };
 		const unsigned int left =
 			palskin_group(g_dev, x, point, decl != NULL, skx,
-				      &skinned, cp ? &hk : NULL);
-		if (left && g_cpk && g_cpk->pend)
+				      &skinned, cp ? &hk : NULL, &rl);
+		if (left && cp && g_cpk->pend)
 			cpkt_fell(g_cpk);
 		if (!left) {
 			g_grp_path = "palette";
@@ -5045,7 +5142,7 @@ static void native_group_body_x(const GfxDraw *d, WlD3d8VertexShader *decl)
 		if (g_cl_on)
 			g_cl->w.point++;
 		g_grp_path = "point";
-		int fell = 0;
+		int fell = 0, relit = 0;
 
 		for (uint32_t i = 0; i < x->nops; ++i)
 			for (uint32_t h = 0; h < halves; ++h) {
@@ -5066,9 +5163,19 @@ static void native_group_body_x(const GfxDraw *d, WlD3d8VertexShader *decl)
 				/* (native_draw reads its arrays alone) */
 				memcpy(&dd, d, sizeof(dd));
 				dd.native = &one;
-				if (!native_draw(
-					    &dd, o->count, xb_prim(o->prim),
-					    x->idx + o->first, o->lo, o->hi)) {
+				int ok = native_draw(&dd, o->count,
+						     xb_prim(o->prim),
+						     x->idx + o->first, o->lo,
+						     o->hi);
+
+				if (!ok && !relit && relight(&dd, x->box)) {
+					relit = 1;
+					ok = native_draw(&dd, o->count,
+							 xb_prim(o->prim),
+							 x->idx + o->first,
+							 o->lo, o->hi);
+				}
+				if (!ok) {
 					native_fallback_x(&one, o->count,
 							  xb_prim(o->prim),
 							  x->idx + o->first,
@@ -5228,8 +5335,9 @@ static int cpkt_blocks_timed(void *owner, const float P[12], const float N[9],
 	g_cpk->st.blocks_asked++;
 	return r;
 }
-static int cpkt_run_fn(const struct GfxNative *x, void *rec,
-		       const struct D3d8CpktIn *in)
+/* more: a mesh's group after its first, the target and the world the same */
+static int cpkt_run_x(const struct GfxNative *x, void *rec,
+		      const struct D3d8CpktIn *in, int more)
 {
 	const uint64_t tr0 = g_cpk_log ? gfx_now_ns() : 0;
 	struct Z4Entry *e = (struct Z4Entry *)rec;
@@ -5241,9 +5349,9 @@ static int cpkt_run_fn(const struct GfxNative *x, void *rec,
 	const struct GfxPalSkin *ps = x->pal;
 	const int pshape = e ? wl_d3d8_z4_rec_palette(e->rec) : -1;
 
-	if (!g_up || !g_cpk || !e || !x->list || x->interleave ||
-	    chrtrace_now() || !use_target() || (ps != NULL) != (pshape >= 0) ||
-	    (ps && !g_cpk_pal)) {
+	if (!g_up || !g_cpk || !e || !x->list ||
+	    (!more && (x->interleave || chrtrace_now() || !use_target())) ||
+	    (ps != NULL) != (pshape >= 0) || (ps && !g_cpk_pal)) {
 		wl_d3d8_pkt_exit(g_dev, WL_D3D8_PKT_EXIT_MISS);
 		return g_cpk ? (g_cpk->st.not_armed++, 0) : 0;
 	}
@@ -5251,14 +5359,14 @@ static int cpkt_run_fn(const struct GfxNative *x, void *rec,
 		g_native_gather = native_gather_default();
 		charslist_arm_env();
 	}
-	int zero = 1;
+	int zero = !more;
 
 	for (int k = 0; k < 16 && zero; ++k)
 		zero = in->wv[k] == 0.0f;
-	uint32_t nidx = 0;
-	int bad = g_native_gather != 0;
+	uint32_t nidx = x->idx_all;
+	int bad = g_native_gather != 0 || (nidx && x->idx_top >= x->nverts);
 
-	for (uint32_t i = 0; i < x->nops && !bad; ++i)
+	for (uint32_t i = 0; !x->idx_all && i < x->nops && !bad; ++i)
 		bad = x->ops[i].hi >= x->nverts || !x->ops[i].count,
 		nidx += x->ops[i].count;
 	if (zero || bad) {
@@ -5411,6 +5519,16 @@ static int cpkt_run_fn(const struct GfxNative *x, void *rec,
 		count_lit(in->hd, nidx * halves);
 	return 1;
 }
+static int cpkt_run_fn(const struct GfxNative *x, void *rec,
+		       const struct D3d8CpktIn *in)
+{
+	return cpkt_run_x(x, rec, in, 0);
+}
+static int cpkt_more_fn(const struct GfxNative *x, void *rec,
+			const struct D3d8CpktIn *in)
+{
+	return cpkt_run_x(x, rec, in, 1);
+}
 static int cpkt_set_half_fn(uint64_t lkey)
 {
 	return wl_d3d8_cpkt_set_half(lkey);
@@ -5452,8 +5570,9 @@ static int cpkt_prepare(uint64_t key, const float wv[16], const GfxDraw *d)
 }
 
 static struct D3d8CpktFns g_cpk_fns = {
-	NULL,	     &g_z4_epoch,   cpkt_set_half_fn, cpkt_head_fn, cpkt_run_fn,
-	cpkt_arm_fn, cpkt_taken_fn, cpkt_exit_fn,     cpkt_mem,	    NULL
+	NULL,	     &g_z4_epoch, cpkt_set_half_fn, cpkt_head_fn,
+	cpkt_run_fn, cpkt_arm_fn, cpkt_taken_fn,    cpkt_exit_fn,
+	cpkt_mem,    NULL,	  cpkt_more_fn
 };
 
 static void cpkt_arm_env(void)
@@ -5528,6 +5647,13 @@ static void cpkt_arm_env(void)
 
 		g_cpk_pal = pe && *pe ? atoi(pe) != 0 : 1;
 		d3d8_cpkt_palette(g_cpk_pal);
+	}
+	{
+		const char *f = getenv("FFXI_GX_CHARS_FAST");
+
+		g_cpk_fast = f && *f ? (uint32_t)strtoul(f, NULL, 0) : 0;
+		d3d8_chars_fast(g_cpk_fast);
+		c->retake = (g_cpk_fast & D3D8_CHARS_RETAKE) != 0;
 	}
 	g_cpk_fns.prepare = zone4_env("FFXI_GX_CPKT_LIGHTS") ? cpkt_prepare :
 							       NULL;
@@ -5755,7 +5881,7 @@ static void cpkt_log_due(uint64_t now)
 	 * the palette groups' own: the front's, the back end's runs and
 	 * captures, the device's draws, the dry check's matrices
 	 */
-	rt_log("[cpkt] palette (lever %d): a frame: groups %.1f, hits %.1f, misses %.1f, the gate \"palette off\" %.1f; runs asked %.1f, drawn %.1f, refused for the blocks %.1f; captures made %.1f, given up (the palette left the group to the old way) %.1f, records made %.1f; device: palette draws %.1f, halves %.1f, today's records refused for a palette's current matrix %.1f; dry: draws %llu, matrices compared %llu, different %llu\n",
+	rt_log("[cpkt] palette (lever %d): a frame: groups %.1f, hits %.1f, misses %.1f, the gate \"palette off\" %.1f; runs asked %.1f, drawn %.1f, refused for the blocks %.1f; captures made %.1f, given up (the palette left the group to the old way) %.1f, records made %.1f; device: palette draws %.1f, halves %.1f, today's records refused for a palette's current matrix %.1f; hits drawn once GX was begun again %.1f; dry: draws %llu, matrices compared %llu, different %llu\n",
 	       gfx_gx_cpktpal_get(),
 	       (double)(f.pal_groups - o->f.pal_groups) / fr,
 	       (double)(f.pal_hits - o->f.pal_hits) / fr,
@@ -5774,9 +5900,36 @@ static void cpkt_log_due(uint64_t now)
 	       (double)(d.pal_draws - o->d.pal_draws) / fr,
 	       (double)(d.pal_halves - o->d.pal_halves) / fr,
 	       (double)(d.current_refused - o->d.current_refused) / fr,
+	       (double)(b->retaken - o->b.retaken) / fr,
 	       (unsigned long long)b->dry_pal,
 	       (unsigned long long)b->dry_pal_compared,
 	       (unsigned long long)b->dry_pal_different);
+	if (g_cpk_fast & D3D8_CHARS_MESH) {
+		static const char *const name[D3D8_MESH_STOPS] = {
+			"gate",	  "set unknown", "texture",
+			"no way", "scene",	 "refused"
+		};
+		char stops[200];
+
+		at = 0;
+		stops[0] = 0;
+		for (unsigned int k = 0; k < D3D8_MESH_STOPS; ++k)
+			if (at < (int)sizeof(stops) &&
+			    f.mesh_stop[k] != o->f.mesh_stop[k])
+				at += snprintf(stops + at,
+					       sizeof(stops) - (size_t)at,
+					       " %s %.1f", name[k],
+					       (double)(f.mesh_stop[k] -
+							o->f.mesh_stop[k]) /
+						       fr);
+		rt_log("[cpkt] meshes from one check: a frame: runs %.1f, whole %.1f, groups %.1f, %.0f us; stopped:%s; dry: %llu\n",
+		       (double)(f.meshes - o->f.meshes) / fr,
+		       (double)(f.mesh_whole - o->f.mesh_whole) / fr,
+		       (double)(f.mesh_groups - o->f.mesh_groups) / fr,
+		       (double)(f.mesh_ns - o->f.mesh_ns) / fr / 1e3,
+		       stops[0] ? stops : " none",
+		       (unsigned long long)f.mesh_dry);
+	}
 	{
 		/*
 		 * the captures not wasted (every refusal before anything
@@ -5935,10 +6088,9 @@ static struct {
 	uint32_t why[WL_D3D8_EXT_WHY_COUNT];
 } g_shs;
 
-static int shadow_draw(const GfxDraw *d, uint32_t fvf)
+/* the viewport and the scissor, as every draw's */
+static void shadow_view(const GfxDraw *d)
 {
-	const struct GfxNative *x = d->native;
-
 	if (!L.valid || g_view_stale || memcmp(L.vp, d->vp, sizeof(L.vp))) {
 		WlD3d8Viewport v = { d->vp[0], d->vp[1], d->vp[2],
 				     d->vp[3], 0,	 1 };
@@ -5962,6 +6114,25 @@ static int shadow_draw(const GfxDraw *d, uint32_t fvf)
 	g_view_stale = 0;
 	for (int i = 0; i < 4; ++i)
 		g_half[i] = -1;
+}
+
+static void shadow_transforms(const GfxDraw *d)
+{
+	if (!L.valid || memcmp(L.wv, d->u.wv, sizeof(L.wv)) ||
+	    memcmp(L.proj, d->proj, sizeof(L.proj))) {
+		wl_d3d8_set_transform(g_dev, 6, d->u.wv);
+		wl_d3d8_set_transform(g_dev, 0, IDENTITY);
+		wl_d3d8_set_transform(g_dev, 1, d->proj);
+		memcpy(L.wv, d->u.wv, sizeof(L.wv));
+		memcpy(L.proj, d->proj, sizeof(L.proj));
+	}
+}
+
+static int shadow_draw(const GfxDraw *d, uint32_t fvf)
+{
+	const struct GfxNative *x = d->native;
+
+	shadow_view(d);
 	set_stages(d);
 	set_raster(d);
 	set_lighting(d);
@@ -5971,14 +6142,7 @@ static int shadow_draw(const GfxDraw *d, uint32_t fvf)
 		L.fvf = fvf;
 		L.decl = NULL;
 	}
-	if (!L.valid || memcmp(L.wv, d->u.wv, sizeof(L.wv)) ||
-	    memcmp(L.proj, d->proj, sizeof(L.proj))) {
-		wl_d3d8_set_transform(g_dev, 6, d->u.wv);
-		wl_d3d8_set_transform(g_dev, 0, IDENTITY);
-		wl_d3d8_set_transform(g_dev, 1, d->proj);
-		memcpy(L.wv, d->u.wv, sizeof(L.wv));
-		memcpy(L.proj, d->proj, sizeof(L.proj));
-	}
+	shadow_transforms(d);
 	L.valid = 1;
 	WlD3d8External e;
 
@@ -6054,6 +6218,8 @@ static int shadow_draw(const GfxDraw *d, uint32_t fvf)
 	return 1;
 }
 
+#include "gfx_gx_cast.h"
+
 /*
  * the packet's counters for the host's line (result[]: refused begins by reason
  * are in the [gx] lines' sum)
@@ -6095,6 +6261,15 @@ static int creator_prelit_packet(const GfxDraw *d, uint32_t n)
 			return 0;
 	}
 	return 1;
+}
+
+#include "gfx_gx_fxkeep.h"
+#include "gfx_gx_mesh.h"
+
+void gfx_feedback_hold(int on)
+{
+	if (g_up)
+		wl_d3d8_feedback_hold(g_dev, on != 0);
 }
 
 void gfx_draw(const GfxDraw *d)
@@ -6203,7 +6378,9 @@ void gfx_draw(const GfxDraw *d)
 		 * the ground shadow's packet (shadow_draw above): drawn, or
 		 * left to the caller's old path (result[0] 0)
 		 */
-		if (!decl && fvf == 0x142u && shadow_draw(d, fvf)) {
+		if (d->native->cast ?
+			    cast_draw(d) :
+			    !decl && fvf == 0x142u && shadow_draw(d, fvf)) {
 			g_st.draws += d->native->nsrec;
 			g_st.verts += n;
 			return;
@@ -6215,7 +6392,11 @@ void gfx_draw(const GfxDraw *d)
 		 * the zone's own display lists (above): drawn so, else the old
 		 * path below (the packet's streams the game's)
 		 */
-		if (!decl && zone_draw(d, n, prim, fvf)) {
+		const uint64_t dark = g_zst.why[WL_D3D8_EXT_LIGHT];
+
+		if (!decl && (zone_draw(d, n, prim, fvf) ||
+			      (g_zst.why[WL_D3D8_EXT_LIGHT] != dark &&
+			       own_draw(d, n, prim)))) {
 			g_st.draws++;
 			g_st.verts += n;
 			if (d->vs.lighting)
@@ -6311,7 +6492,7 @@ void gfx_draw(const GfxDraw *d)
 		int drawn_a = decl && native_draw(d, n, prim, idx, lo, hi);
 
 		if (!drawn_a) {
-			native_fallback(d, n, prim, idx, lo, hi);
+			native_fallback(d->native, n, prim, idx, lo, hi);
 			L.decl = NULL;
 			L.fvf = 0x112u;
 		}
@@ -6699,6 +6880,9 @@ void gfx_draw(const GfxDraw *d)
 							      g_creator_prelit);
 			else
 				wl_d3d8_draw_vertices(g_dev, prim, 0, n);
+		} else if (!idx && mesh_draw(d, d->buf[st], base, size, stride,
+					     prim, n)) {
+			/* (GX's own list of it) */
 		} else if (d->buf[st] && d->buf[st]->va &&
 			   !getenv_cached_up()) {
 			/*
@@ -7005,6 +7189,64 @@ unsigned int gfx_gx_zgx_lmake(const GfxDraw *d, const struct GfxNative *x,
 	if (w == WL_D3D8_ZGX_CPULIT)
 		zone_bright_ask(g_dev, x, &e, WL_D3D8_EXT_LIGHT);
 	return w;
+}
+
+/* the most a colour byte of the vertices differs between a and b */
+static uint32_t own_differs(const uint32_t *a, const uint32_t *b, uint32_t n)
+{
+	uint32_t most = 0;
+
+	for (uint32_t i = 0; i < n; i++, a += 9, b += 9)
+		for (int k = 0; k < 32; k += 8) {
+			const int d =
+				(int)(a[6] >> k & 255) - (int)(b[6] >> k & 255);
+			const uint32_t u = (uint32_t)(d < 0 ? -d : d);
+
+			most = u > most ? u : most;
+		}
+	return most;
+}
+
+/*
+ * A town piece's colours written over by its light (host/zgx_own.h): d gives
+ * the material and the lighting states, the lights and the world are the
+ * world's own. wv: the colours made a second time from d's lights, which are
+ * the camera's, and compared.
+ */
+int gfx_gx_zgx_own_light(const GfxDraw *d, const uint32_t *lights, uint32_t nl,
+			 const float world[16], const float *wv,
+			 uint32_t *words, uint32_t n, uint32_t *worst)
+{
+	_Static_assert(sizeof(WlD3d8Light) == 26 * 4,
+		       "the device's light is a D3DLIGHT8, word for word");
+	WlD3d8Light own[GFX_NLIGHTS], seen[GFX_NLIGHTS];
+	uint32_t *check = NULL;
+	int lit;
+
+	if (!g_up || !d->vs.lighting || nl > GFX_NLIGHTS)
+		return 0;
+	memcpy(own, lights, nl * sizeof(own[0]));
+	set_lighting(d);
+	if (!L.valid || L.fvf != 0x152u || L.decl) {
+		wl_d3d8_set_vertex_shader(g_dev, NULL);
+		wl_d3d8_set_fvf(g_dev, 0x152u);
+		L.fvf = 0x152u;
+		L.decl = NULL;
+	}
+	if (wv)
+		check = (uint32_t *)malloc((size_t)n * 36);
+	if (check)
+		memcpy(check, words, (size_t)n * 36);
+	lit = wl_d3d8_light_words(g_dev, own, nl, world, words, n);
+	if (lit && check) {
+		for (uint32_t i = 0; i < d->vs.nlights; i++)
+			light_of(&seen[i], d->vs.light_type[i], &d->u.light[i]);
+		if (wl_d3d8_light_words(g_dev, seen, d->vs.nlights, wv, check,
+					n))
+			*worst = own_differs(words, check, n);
+	}
+	free(check);
+	return lit;
 }
 
 const WlGxDirectList *gfx_gx_zgx_list(const struct GfxNative *x, uint32_t tag,
@@ -8810,6 +9052,7 @@ void gfx_present(GfxTex *backbuffer)
 	dtrace_present();
 	g_scratch_chunk = 0;
 	g_scratch_at = 0;
+	memset(g_fb, 0, sizeof(g_fb));
 	native_frame();
 	++g_frames_total;
 	/*
@@ -9761,8 +10004,9 @@ void gfx_present(GfxTex *backbuffer)
 /* --- what the Wii does not have: the scene renderer, its effects */
 void gfx_scene_done(GfxTex *color, const GfxScene *s)
 {
-	(void)color;
-	(void)s;
+	/* The world is drawn and the menus are not: the depth is right here. */
+	if (color)
+		gfx_occl_scene(color->w, color->h, s);
 }
 void gfx_fx_set(const char *key, float v)
 {

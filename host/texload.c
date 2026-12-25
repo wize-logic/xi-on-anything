@@ -118,11 +118,19 @@ static int x87_double(const Guest *g)
 	return ((g->fcw >> 8) & 3u) != 0;
 }
 
+/* The game's memory is little-endian on every machine. */
+static void put_le32(uint8_t out[4], uint32_t v)
+{
+	out[0] = (uint8_t)v;
+	out[1] = (uint8_t)(v >> 8);
+	out[2] = (uint8_t)(v >> 16);
+	out[3] = (uint8_t)(v >> 24);
+}
+
 static void put_block(uint8_t out[8], uint16_t c0, uint16_t c1, uint32_t bits)
 {
-	memcpy(out, &c0, 2);
-	memcpy(out + 2, &c1, 2);
-	memcpy(out + 4, &bits, 4);
+	put_le32(out, (uint32_t)c1 << 16 | c0);
+	put_le32(out + 4, bits);
 }
 
 /*
@@ -453,7 +461,8 @@ static int encode_bc2(const Rgba pt[16], uint8_t out[16])
 				err[i + 5] = F(e * 0.0625 + err[i + 5]);
 		}
 	}
-	memcpy(out, bits, 8);
+	put_le32(out, bits[0]);
+	put_le32(out + 4, bits[1]);
 	return encode_rgb(pt, 0, out + 8);
 }
 
@@ -487,8 +496,7 @@ static void normal_map(uint32_t heights, int32_t w, int32_t h, uint8_t *out)
 				g = (uint32_t)(int64_t)(dx * k) + 0x80u;
 				b = 0x80u - (uint32_t)(int64_t)(k * -255.0);
 			}
-			uint32_t v = (r << 8 | g) << 8 | b;
-			memcpy(out, &v, 4);
+			put_le32(out, (r << 8 | g) << 8 | b);
 		}
 	}
 }
@@ -580,7 +588,13 @@ static void wrap_block(Guest *g, int bc2, uint32_t out, uint32_t colours,
 	size_t size = bc2 ? 16 : 8;
 	uint64_t t0 = g_mode == 2 ? rt_monotonic_ns() : 0;
 	Rgba pt[16];
-	memcpy(pt, GUEST_PTR(colours), sizeof pt);
+
+	for (uint32_t i = 0; i < 16; i++, colours += 16) {
+		pt[i].r = rdf32(colours);
+		pt[i].g = rdf32(colours + 4);
+		pt[i].b = rdf32(colours + 8);
+		pt[i].a = rdf32(colours + 12);
+	}
 	int path = !x87_double(g) ? DEFER :
 		   bc2		  ? encode_bc2(pt, mine) :
 				    encode_rgb(pt, key, mine);

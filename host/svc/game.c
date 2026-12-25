@@ -118,16 +118,12 @@ int xi_game_wr(uint32_t a, const void *in, uint32_t n)
 
 uint32_t xi_game_rd32(uint32_t a)
 {
-	uint32_t v = 0;
-	xi_game_rd(a, &v, 4);
-	return v;
+	return a && a <= 0xfffffffcu && xi_mapped(a, 4) ? rd32(a) : 0;
 }
 
 uint16_t xi_game_rd16(uint32_t a)
 {
-	uint16_t v = 0;
-	xi_game_rd(a, &v, 2);
-	return v;
+	return a && a <= 0xfffffffeu && xi_mapped(a, 2) ? rd16(a) : 0;
 }
 
 uint8_t xi_game_rd8(uint32_t a)
@@ -756,10 +752,7 @@ int32_t xi_game_player_index(void)
 	uint32_t g = xi_game_ptr_value(XI_P_PLAYER_INDEX);
 	if (g == 0)
 		return -1;
-	uint16_t v;
-	if (!xi_game_rd(g, &v, 2))
-		return -1;
-	int32_t i = (int16_t)v; /* the game sign-extends it */
+	int32_t i = (int16_t)xi_game_rd16(g); /* the game sign-extends it */
 	return i > 0 && (uint32_t)i < xi_game_entity_count() ? i : -1;
 }
 

@@ -15,6 +15,12 @@
  *   buffer and is compared at each draw and at the end. It is bit exact only
  *   where the translation is (XI_WII_FP_EXACT=1's DOL on the Wii).
  * - FFXI_GX_SHADOWRX_LOG=1 logs a "[gxshadow]" line every 2 s.
+ *
+ * The wrap of f_101843d0 (shadow_cast) does the same for the shadow made of the
+ * character's own shape, which the Config's real shadows draw for everyone near
+ * enough (gs_cast). GX lays it on the ground (gs_lay); FFXI_GX_SHADOWCAST=1 has
+ * the processor project every triangle, as the game does, and 0 leaves the
+ * shadow to the game.
  */
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -50,9 +56,16 @@
  */
 extern void gfx_gx_shadow_stats(uint64_t out[7], uint32_t why[8])
 	__attribute__((weak));
+extern void gfx_gx_cast_stats(uint32_t out[5]) __attribute__((weak));
 #endif
 extern GuestFn rt_wrap_shadow_ground;
 extern const GuestFn rt_orig_shadow_ground;
+#if defined(FFXI_WRAP_SHADOW_CAST) && defined(FFXI_SHADOW_CAST_SCALE) && \
+	defined(FFXI_SHADOW_CAST_K_FADE)
+#define HAVE_GXCAST 1
+extern GuestFn rt_wrap_shadow_cast;
+extern const GuestFn rt_orig_shadow_cast;
+#endif
 
 enum {
 	/*
@@ -72,6 +85,8 @@ enum {
 };
 static int g_gs_mode, g_gs_merge, g_gs_dry, g_gs_log, g_gs_armed, g_gs_bad,
 	g_gs_checked;
+/* the shadow of the character's own shape (FFXI_GX_SHADOWCAST: 0, 1 or 2) */
+static int g_gs_cast;
 /* the lever shadowbox (0 1 2 3); FFXI_GX_SHADOWBOX_DRY */
 static int g_gs_box, g_gs_boxdry;
 /* the lever shadowz1: an actor's meshes one chain (1), or a draw a mesh */
@@ -107,6 +122,8 @@ static struct {
 	 */
 	uint32_t z1_chains, z1_recs, z1_tris, z1_refused, z1_nomem, z1_rebegun,
 		z1_dropped, z1_flush_full;
+	/* the shadows GX could not be given the ground of (gs_lay) */
+	uint32_t lay_refused;
 	/*
 	 * the x87 control word the game called with last (precision bits 0x300:
 	 * 0x023f or 0x027f 53-bit, this port's; 0x007f 24-bit)
@@ -147,6 +164,10 @@ static int gs_check(void)
 {
 	if (!g_gs_checked) {
 		g_gs_checked = 1;
+#ifdef HAVE_GXCAST
+		if (rdf32(FFXI_SHADOW_CAST_K_FADE + RD) != 32.0f)
+			g_gs_cast = 0;
+#endif
 		if (!gs_consts_ok()) {
 			g_gs_bad = 1;
 			gs_install(0);
@@ -154,6 +175,62 @@ static int gs_check(void)
 		}
 	}
 	return !g_gs_bad;
+}
+
+/* a call of either shadow, its arguments read */
+struct GsAsk {
+	uint32_t mgr, pos, size;
+	int cast;
+	uint32_t light, tex; /* (cast) */
+};
+
+static struct GsAsk gs_ask(const Guest *g, int cast)
+{
+	struct GsAsk a = { .mgr = g->ecx, .pos = rt_arg(g, 0), .cast = cast };
+
+	if (cast) {
+		a.light = rt_arg(g, 1);
+		a.tex = rt_arg(g, 2);
+	}
+	a.size = rt_arg(g, cast ? 3 : 1);
+	return a;
+}
+
+static struct GsAddr gs_addr(uint32_t verts, int box)
+{
+	struct GsAddr a = { .zbias = FFXI_SHADOW_GROUND_ZBIAS + RD,
+			    .zbias_end = FFXI_SHADOW_GROUND_ZBIAS_END + RD,
+			    .verts = verts,
+			    .box = box };
+
+#ifdef HAVE_GXCAST
+	a.cast_scale = FFXI_SHADOW_CAST_SCALE + RD;
+#endif
+	return a;
+}
+
+/* the walk of either; 0 when the simple shadow has no texture */
+static int gs_walk(const struct GsAsk *a, uint32_t verts, int box,
+		   unsigned int cw, const struct GsOps *ops, struct GsStats *st)
+{
+	const struct GsAddr ad = gs_addr(verts, box);
+
+	if (!a->cast)
+		return gs_ground(&ad, a->mgr, a->pos, a->size, cw, ops, st);
+	gs_cast(&ad, a->mgr, a->pos, a->light, a->tex, a->size, cw, ops, st);
+	return 1;
+}
+
+static void gs_orig(Guest *g, int cast)
+{
+#ifdef HAVE_GXCAST
+	if (cast) {
+		rt_orig_shadow_cast(g);
+		return;
+	}
+#endif
+	(void)cast;
+	rt_orig_shadow_ground(g);
 }
 
 /* the device's calls from the host */
@@ -628,16 +705,16 @@ static void gs_dry_draw(void *u, uint32_t count, uint32_t inst, int cw)
 	d3d8_host_stream(0, 0, 0); /* (as DrawPrimitiveUP leaves stream 0) */
 }
 
-static void gs_dry(Guest *g)
+static void gs_dry(Guest *g, int cast)
 {
-	const uint32_t mgr = g->ecx, pos = rt_arg(g, 0), size = rt_arg(g, 1),
-		       verts = FFXI_SHADOW_GROUND_VERTS + RD;
+	const struct GsAsk ask = gs_ask(g, cast);
+	const uint32_t pos = ask.pos, verts = FFXI_SHADOW_GROUND_VERTS + RD;
 	const uint32_t wrapper = rd32(FFXI_SCENE_DEV + RD),
 		       sb = d3d8_state_bytes();
 	uint8_t *s0 = (uint8_t *)malloc(2 * (size_t)sb);
 	if (!s0 || !g_gs_side || !wrapper) {
 		free(s0);
-		rt_orig_shadow_ground(g);
+		gs_orig(g, cast);
 		return;
 	}
 	uint8_t *fin = s0 + sb;
@@ -649,14 +726,12 @@ static void gs_dry(Guest *g)
 	const struct GsOps ops = { &run,	gs_rs,	 gs_tss,
 				   gs_tex,	gs_vs,	 gs_proj_get,
 				   gs_proj_set, gs_near, gs_dry_world,
-				   gs_dry_draw, NULL,	 NULL };
-	const struct GsAddr ad = { FFXI_SHADOW_GROUND_ZBIAS + RD,
-				   FFXI_SHADOW_GROUND_ZBIAS_END + RD, g_gs_side,
-				   0 };
+				   gs_dry_draw, NULL,	 NULL,
+				   NULL };
 	struct GsStats st = { 0 };
 	g_gs_walk.n = g_gs_walk.nbytes = 0, g_gs_walk.lost = 0,
 	g_gs_to = &g_gs_walk;
-	const int walked = gs_ground(&ad, mgr, pos, size, g->fcw, &ops, &st);
+	const int walked = gs_walk(&ask, g_gs_side, 0, g->fcw, &ops, &st);
 	g_gs_to = NULL;
 	d3d8_state_save(fin);
 	d3d8_state_load(s0);
@@ -666,7 +741,7 @@ static void gs_dry(Guest *g)
 	g_gs_game.n = g_gs_game.nbytes = 0, g_gs_game.lost = 0,
 	g_gs_to = &g_gs_game;
 	d3d8_set_up_trace(gs_rec);
-	rt_orig_shadow_ground(g);
+	gs_orig(g, cast);
 	d3d8_set_up_trace(NULL);
 	g_gs_to = NULL;
 	char what[256] = "";
@@ -753,9 +828,7 @@ static void gs_dry(Guest *g)
  */
 static void gs_box_check(Guest *g)
 {
-	const struct GsAddr ad = { FFXI_SHADOW_GROUND_ZBIAS + RD,
-				   FFXI_SHADOW_GROUND_ZBIAS_END + RD, g_gs_side,
-				   0 };
+	const struct GsAddr ad = gs_addr(g_gs_side, 0);
 	const uint32_t mgr = g->ecx, pos = rt_arg(g, 0), size = rt_arg(g, 1);
 	uint32_t drawn_off = 0;
 	g_gs.bdry_calls++;
@@ -781,30 +854,234 @@ static void gs_box_check(Guest *g)
 	g_gs.bdry_draws += drawn_off;
 }
 
-/* the wrap */
-static void gs_wrap(Guest *g)
+#if defined(HAVE_GXCAST) && (defined(FFXI_WII) || defined(XI_WII_HOST_TEST))
+/*
+ * The ground under a shadow of the character's own shape, for GX to lay it
+ * there (gfx_gx_cast.h). The map's meshes stand still, so each one's box in the
+ * world is worked out once and looked at again only when its words change.
+ */
+enum {
+	GS_LAY_BOXES = 512,
+	GS_LAY_MOST = 128, /* meshes under one shadow */
+};
+struct GsLayBox {
+	uint32_t inst, mesh, print, frame;
+	uint32_t tris; /* 0: not one GX can be given */
+	float lo[3], hi[3];
+};
+static struct GsLayBox *g_gs_boxes;
+static struct GfxCastMesh *g_gs_under;
+static uint32_t g_gs_nunder;
+static int g_gs_under_lost;
+/* the shadow's own box: x, y and z */
+static float g_gs_reach[2][3];
+
+static uint32_t gs_lay_print(uint32_t inst, uint32_t mesh, int32_t tris)
+{
+	const uint32_t vtx = rd32(mesh), tri = rd32(mesh + 8u);
+	uint32_t h = gs_box_fp(vtx, tri, tris);
+
+	for (uint32_t k = 0; k < 16; ++k)
+		h = (h ^ rd32(inst + 4u * k)) * 16777619u;
+	h = (h ^ vtx) * 16777619u;
+	h = (h ^ tri) * 16777619u;
+	return (h ^ (uint32_t)tris) * 16777619u;
+}
+
+/* a corner's place in the world */
+static void gs_lay_point(const float in[16], uint32_t vtx, uint32_t tri, int k,
+			 float out[3])
+{
+	const uint32_t ix = rd16(tri + 2u * (uint32_t)k) &
+			    (k ? 0x3fffu : 0x7fffu);
+	float p[3];
+
+	gs_point(vtx + 12u * ix, p);
+	for (int c = 0; c < 3; ++c)
+		out[c] = p[0] * in[c] + p[1] * in[4 + c] + p[2] * in[8 + c] +
+			 in[12 + c];
+}
+
+static void gs_lay_inst(uint32_t inst, float in[16])
+{
+	for (uint32_t k = 0; k < 16; ++k)
+		in[k] = rdf32(inst + 4u * k);
+}
+
+static const struct GsLayBox *gs_lay_box(uint32_t inst, uint32_t mesh)
+{
+	const uint32_t at = (inst >> 4 ^ mesh >> 2) * 2654435761u >> 23;
+	struct GsLayBox *b = &g_gs_boxes[at % GS_LAY_BOXES];
+	int32_t tris = (int16_t)rd16(mesh + 0xcu);
+	const int same = b->inst == inst && b->mesh == mesh;
+	uint32_t print;
+	float in[16];
+
+	if (same && b->frame == g_gs_frames)
+		return b;
+	/* (the game stops a mesh after 1501 triangles) */
+	tris = tris < 0 ? 0 : tris > GS_TRIS_CAP + 1 ? GS_TRIS_CAP + 1 : tris;
+	print = tris ? gs_lay_print(inst, mesh, tris) : 0;
+	b->frame = g_gs_frames;
+	if (same && b->print == print)
+		return b;
+	b->inst = inst;
+	b->mesh = mesh;
+	b->print = print;
+	b->tris = gs_affine(inst) ? (uint32_t)tris : 0;
+	for (int c = 0; c < 3; ++c) {
+		b->lo[c] = INFINITY;
+		b->hi[c] = -INFINITY;
+	}
+	gs_lay_inst(inst, in);
+	for (uint32_t t = 0; t < 3u * b->tris; ++t) {
+		float p[3];
+
+		gs_lay_point(in, rd32(mesh), rd32(mesh + 8u) + 8u * (t / 3u),
+			     (int)(t % 3u), p);
+		for (int c = 0; c < 3; ++c) {
+			b->lo[c] = fminf(b->lo[c], p[c]);
+			b->hi[c] = fmaxf(b->hi[c], p[c]);
+		}
+	}
+	return b;
+}
+
+static void gs_lay_take(struct GsWalk *w, uint32_t inst, uint32_t mesh)
+{
+	const struct GsLayBox *b;
+	struct GfxCastMesh *g;
+
+	if ((int16_t)rd16(mesh + 0xcu) <= 0)
+		return;
+	b = gs_lay_box(inst, mesh);
+	if (!b->tris || g_gs_nunder == GS_LAY_MOST) {
+		g_gs_under_lost = 1;
+		return;
+	}
+	w->st->boxed++;
+	for (int c = 0; c < 3; ++c)
+		if (!(b->lo[c] <= g_gs_reach[1][c] &&
+		      b->hi[c] >= g_gs_reach[0][c])) {
+			w->st->rejected++;
+			w->st->rej_tris += b->tris;
+			return;
+		}
+	g = &g_gs_under[g_gs_nunder++];
+	g->key = (uint64_t)(inst ^ b->print) << 32 | (mesh ^ b->print >> 5);
+	g->tris = b->tris;
+	g->inst = inst;
+	g->mesh = mesh;
+	w->st->draws++;
+	w->st->tris += b->tris;
+}
+
+/* a mesh's corners in the world, a mirrored one's turned to face the same */
+static const uint32_t *gs_lay_words(const struct GfxCastMesh *g)
+{
+	static float *w;
+	static uint32_t cap;
+	const uint32_t vtx = rd32(g->mesh), tri = rd32(g->mesh + 8u);
+	const int turn = rd32(g->inst + 0xa4u) & 1u;
+	float in[16];
+
+	if (g->tris > cap) {
+		const uint32_t want = g->tris < 128u ? 128u : g->tris;
+		float *p = realloc(w, (size_t)want * 36u);
+
+		if (!p)
+			return NULL;
+		w = p;
+		cap = want;
+	}
+	gs_lay_inst(g->inst, in);
+	for (uint32_t t = 0; t < g->tris; ++t)
+		for (int k = 0; k < 3; ++k)
+			gs_lay_point(in, vtx, tri + 8u * t,
+				     turn && k ? 3 - k : k,
+				     w + 9u * t + 3u * (uint32_t)k);
+	return (const uint32_t *)w;
+}
+
+/* struct GsOps.lay */
+static int gs_lay(void *u, struct GsWalk *w, uint32_t mgr, uint32_t pos)
+{
+	static const uint32_t ident[16] = { 0x3f800000u, 0, 0, 0, 0,
+					    0x3f800000u, 0, 0, 0, 0,
+					    0x3f800000u, 0, 0, 0, 0,
+					    0x3f800000u };
+	const float *m = w->m, size = 1.0f / rdf32(w->ad->cast_scale);
+	/* the shadow's square is turned to the light: its corners' reach */
+	const float side =
+		0.5f * size * size * (fabsf(m[0]) + fabsf(m[8])) + 0.05f;
+	uint32_t res[4] = { 0 };
+	struct GfxCast k;
+	struct GfxNative x;
+
+	if (!g_gs_boxes)
+		g_gs_boxes = calloc(GS_LAY_BOXES, sizeof(*g_gs_boxes));
+	if (!g_gs_under)
+		g_gs_under = malloc(GS_LAY_MOST * sizeof(*g_gs_under));
+	if (!g_gs_boxes || !g_gs_under || !(size > 0.0f))
+		return 0;
+	for (int c = 0; c < 3; ++c) {
+		const float p = rdf32(pos + 4u * (uint32_t)c);
+		const float r = c == 1 ? GS_BOX_Y_MIN / 10.0f : side;
+
+		g_gs_reach[0][c] = p - r;
+		g_gs_reach[1][c] = p + r;
+	}
+	g_gs_nunder = 0;
+	g_gs_under_lost = 0;
+	w->each = gs_lay_take;
+	gs_parts(w, mgr, pos);
+	w->each = NULL;
+	if (g_gs_under_lost)
+		return 0;
+	if (g_gs_nunder) {
+		memcpy(k.m, m, sizeof(k.m));
+		k.mesh = g_gs_under;
+		k.n = g_gs_nunder;
+		k.words = gs_lay_words;
+		memset(&x, 0, sizeof(x));
+		x.shadow = 1;
+		x.cast = &k;
+		x.result = res;
+		d3d8_host_transform(256, ident);
+		if (!d3d8_native_shadow(&x)) {
+			g_gs.lay_refused++;
+			return 0;
+		}
+	}
+	if (w->seen)
+		w->o->world(u, w->seen);
+	return 1;
+}
+#define GS_LAY gs_lay
+#else
+#define GS_LAY NULL
+#endif
+
+/* a call of either shadow drawn here; 0: the game's own */
+static int gs_draw_call(Guest *g, int cast)
 {
 	g_gs.fcw = g->fcw;
-	if (!gs_check()) {
+	if (!gs_check() || (cast && !g_gs_cast)) {
 		g_gs.refused++;
-		RT_NEXT(shadow_ground, gs_wrap, g);
-		return;
+		return 0;
 	}
 	if (g_gs_dry) {
-		gs_dry(g);
-		return;
+		gs_dry(g, cast);
+		return 1;
 	}
 #if !defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
-	if (gfx_fx_get("scene_shadows") > 0.0f) {
-		RT_NEXT(shadow_ground, gs_wrap, g);
-		return;
-	}
+	if (gfx_fx_get("scene_shadows") > 0.0f)
+		return 0;
 #endif
 	const uint32_t wrapper = rd32(FFXI_SCENE_DEV + RD);
 	if (!wrapper || g_gs_bad) {
 		g_gs.refused++;
-		RT_NEXT(shadow_ground, gs_wrap, g);
-		return;
+		return 0;
 	}
 	const uint64_t t0 = g_gs_log ? rt_monotonic_ns() : 0;
 	struct GsRun run = { .wrapper = wrapper,
@@ -838,21 +1115,45 @@ static void gs_wrap(Guest *g)
 		 */
 		run.merge = 0;
 #endif
-	const struct GsOps ops = {
-		&run,	     gs_rs,   gs_tss,	gs_tex,	 gs_vs,	 gs_proj_get,
-		gs_proj_set, gs_near, gs_world, gs_draw, gs_end, gs_foot
-	};
-	const struct GsAddr ad = { FFXI_SHADOW_GROUND_ZBIAS + RD,
-				   FFXI_SHADOW_GROUND_ZBIAS_END + RD,
-				   FFXI_SHADOW_GROUND_VERTS + RD, g_gs_box };
-	if (g_gs_boxdry && g_gs_side && rd32(g->ecx + 0x343e4u))
+	const struct GsOps ops = { &run,
+				   gs_rs,
+				   gs_tss,
+				   gs_tex,
+				   gs_vs,
+				   gs_proj_get,
+				   gs_proj_set,
+				   gs_near,
+				   gs_world,
+				   gs_draw,
+				   gs_end,
+				   gs_foot,
+				   run.chain && g_gs_cast > 1 ? GS_LAY : NULL };
+	const struct GsAsk ask = gs_ask(g, cast);
+
+	if (!cast && g_gs_boxdry && g_gs_side && rd32(g->ecx + 0x343e4u))
 		gs_box_check(g);
-	gs_ground(&ad, g->ecx, rt_arg(g, 0), rt_arg(g, 1), g->fcw, &ops,
-		  &g_gs.st);
-	rt_return(g, 0, 8);
+	gs_walk(&ask, FFXI_SHADOW_GROUND_VERTS + RD, g_gs_box, g->fcw, &ops,
+		&g_gs.st);
+	rt_return(g, 0, cast ? 16 : 8);
 	if (g_gs_log)
 		g_gs.ns += rt_monotonic_ns() - t0;
+	return 1;
 }
+
+static void gs_wrap(Guest *g)
+{
+	if (!gs_draw_call(g, 0))
+		RT_NEXT(shadow_ground, gs_wrap, g);
+}
+
+#ifdef HAVE_GXCAST
+static void gs_wrap_cast(Guest *g)
+{
+	gxchars_shapes_draw();
+	if (!gs_draw_call(g, 1))
+		RT_NEXT(shadow_cast, gs_wrap_cast, g);
+}
+#endif
 
 static void gs_install(int on)
 {
@@ -862,6 +1163,12 @@ static void gs_install(int on)
 	 */
 	RT_WRAP_IF(shadow_ground, (on || g_gs_z1 || g_gs_dry) && !g_gs_bad,
 		   RT_ORDER_NORMAL, gs_wrap);
+#ifdef HAVE_GXCAST
+	RT_WRAP_IF(shadow_cast,
+		   (on || g_gs_z1 || g_gs_dry) && g_gs_cast && !g_gs_bad,
+		   RT_ORDER_NORMAL, gs_wrap_cast);
+	gxchars_shapes_arm((on || g_gs_z1) && g_gs_cast && !g_gs_bad);
+#endif
 }
 
 static int gs_batch(void)
@@ -943,7 +1250,7 @@ static int gxshadow_merge_on(void)
 static void gxshadow_setup(void)
 {
 #if defined(FFXI_WII)
-	/* shadowbox 3: the PS2's CheckShadowAreaBBX rule */
+	/* shadowbox 3: a rule like the PS2's CheckShadowAreaBBX */
 	const char *const rx_def = "1", *const z1_def = "1",
 			  *const merge_def = "0", *const box_def = "3";
 #elif !defined(XI_WII_HOST_TEST)
@@ -968,6 +1275,8 @@ static void gxshadow_setup(void)
 	(void)z1_def;
 	g_gs_z1 = 0;
 #endif
+	e = getenv("FFXI_GX_SHADOWCAST");
+	g_gs_cast = e && *e ? atoi(e) : 2;
 	e = getenv("FFXI_GX_SHADOWBOX");
 	e = e && *e ? e : box_def;
 	g_gs_box = atoi(e) < 0 ? 0 : atoi(e) > 3 ? 3 : atoi(e);
@@ -1054,6 +1363,20 @@ static void gxshadow_frame(void)
 		       g_gs.fcw, g_gs_box, g_gs.st.boxed, g_gs.st.rejected,
 		       g_gs.st.rej_tris, g_gs.st.foot_yes, g_gs.st.foot_no);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	if (g_gs_cast > 1 && gfx_gx_cast_stats) {
+		uint32_t n[5];
+
+		gfx_gx_cast_stats(n);
+		rt_log("[gxshadow] laid by GX: %u shadows, lists called %u, made %u, sent unkept %u, refused %u and %u\n",
+		       n[0], n[1], n[2], n[3], n[4], g_gs.lay_refused);
+		g_gs.lay_refused = 0;
+#ifdef HAVE_GXCAST
+		gxchars_shapes_stats(n);
+		rt_log("[gxshadow] shapes: %u passes of %u meshes, %u given up, %.2f ms a frame\n",
+		       n[0], n[1], n[2],
+		       g_gs_frame ? n[3] / 1e3 / g_gs_frame : 0.0);
+#endif
+	}
 	if (g_gs_z1) {
 		uint64_t st[7] = { 0 };
 		uint32_t why[8] = { 0 };

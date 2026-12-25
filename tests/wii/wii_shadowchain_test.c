@@ -554,8 +554,150 @@ TEST chain_refusals(void)
 	PASS();
 }
 
+/*
+ * A shadow GX lays on the ground (WlD3d8External.from_position): the vertices
+ * send their positions alone and GX makes both stages' coordinates from them,
+ * against the same triangles with the coordinates and the fade worked out here.
+ */
+enum { LAID_TRIS = 60, FADE = TEX + 0x10000u, FADE_H = 4 };
+
+static float laid_at(uint32_t t, uint32_t k, float p[3])
+{
+	const float a = (float)t * 0.61f;
+
+	p[0] = 2.0f * sinf(a) + (k == 1 ? 1.1f : -0.4f);
+	p[1] = 0.9f * cosf(a * 1.7f) + (k == 2 ? 0.5f : -0.2f);
+	p[2] = 5.0f + 1.5f * cosf(a) + (k == 2 ? 1.2f : -0.3f);
+	return 0.5f + 0.25f * p[1];
+}
+
+static void laid_fade(WlD3d8Image *im)
+{
+	texture(im);
+	for (uint32_t i = 0; i < TEX_W * FADE_H; i++)
+		put32(FADE + 4u * i, 0xFF000000u | (i % TEX_W) * 0x040404u);
+	im->key = FADE + 0x8000u;
+	im->data_va = FADE;
+	im->size = (TEX_W - 1u) | (FADE_H - 1u) << 12 |
+		   (TEX_W * 4u / 64u - 1u) << 24;
+}
+
+static void laid_fn(bool gx, uint8_t *out)
+{
+	static const float unit[16] = { 1, 0, 0, 0, 0, 1, 0, 0,
+					0, 0, 1, 0, 0, 0, 0, 1 };
+	static const float proj[16] = { 1.2f, 0, 0,	0, 0, 1.6f, 0,	    0,
+					0,    0, 1.01f, 1, 0, 0,    -1.01f, 0 };
+	/* the shadow's u and v of a place, in texels, and the fade's */
+	static const float lay[16] = { 9.0f, -4.0f, 0, 0, 0,  0, 0, 0,
+				       4.0f, 9.0f,  0, 0, 8., 4, 0, 1 };
+	static const float rise[16] = { 0, 0, 0, 0, 0.25f * TEX_W, 0, 0, 0,
+					0, 0, 0, 0, 0.5f * TEX_W,  2, 0, 1 };
+	static uint32_t w[LAID_TRIS * 9];
+	WlD3d8Image fade;
+
+	frame_state(true, 0);
+	rs(WL_D3D8_RS_ALPHATESTENABLE, 0);
+	rs(WL_D3D8_RS_SRCBLEND, ZERO);
+	rs(WL_D3D8_RS_DESTBLEND, INVSRCCOLOR);
+	rs(WL_D3D8_RS_LIGHTING, 0);
+	tss(0, WL_D3D8_TSS_MINFILTER, 2);
+	tss(0, WL_D3D8_TSS_MAGFILTER, 2);
+	wl_d3d8_set_transform(g_dev, 0, unit);
+	wl_d3d8_set_transform(g_dev, 1, proj);
+	wl_d3d8_set_transform(g_dev, 6, unit);
+	for (uint32_t i = 0; i < LAID_TRIS * 3u; i++) {
+		const uint32_t va = VB + 24u * i;
+		float p[3];
+		const float h = laid_at(i / 3u, i % 3u, p) * 256.0f - 2.0f;
+		const uint32_t grey = (uint32_t)(h + 0.5f);
+
+		memcpy(w + 3u * i, p, sizeof(p));
+		for (uint32_t c = 0; c < 3; c++)
+			putf(va + 4u * c, p[c]);
+		put32(va + 12, 0xFF000000u | grey * 0x010101u);
+		for (uint32_t c = 0; c < 2; c++)
+			putf(va + 16 + 4u * c,
+			     p[0] * lay[c] + p[2] * lay[8 + c] + lay[12 + c]);
+	}
+	g_ext_why = 0;
+	if (gx) {
+		WlD3d8External x;
+		unsigned int why = 0;
+
+		laid_fade(&fade);
+		tss(0, WL_D3D8_TSS_COLOROP, 2); /* SELECTARG1 */
+		tss(0, WL_D3D8_TSS_ALPHAOP, 2);
+		wl_d3d8_set_texture(g_dev, 1, &fade);
+		tss(1, WL_D3D8_TSS_COLOROP, 4);
+		tss(1, WL_D3D8_TSS_COLORARG1, 2);
+		tss(1, WL_D3D8_TSS_COLORARG2, 1);
+		tss(1, WL_D3D8_TSS_ALPHAOP, 3);
+		tss(1, WL_D3D8_TSS_ALPHAARG2, 1);
+		tss(1, WL_D3D8_TSS_MINFILTER, 2);
+		tss(1, WL_D3D8_TSS_MAGFILTER, 2);
+		tss(2, WL_D3D8_TSS_COLOROP, 1);
+		for (uint32_t n = 0; n < 2; n++) {
+			tss(n, WL_D3D8_TSS_TEXCOORDINDEX, n | 0x20000u);
+			tss(n, WL_D3D8_TSS_TEXTURETRANSFORMFLAGS, 2);
+			tss(n, WL_D3D8_TSS_ADDRESSU, 3);
+			tss(n, WL_D3D8_TSS_ADDRESSV, 3);
+			wl_d3d8_set_transform(g_dev, 2 + n, n ? rise : lay);
+		}
+		wl_d3d8_set_fvf(g_dev, 0x002);
+		memset(&x, 0, sizeof(x));
+		x.direct = true;
+		x.from_position = true;
+		x.position = w;
+		x.position_stride = 12;
+		if (wl_d3d8_external_begin(g_dev, &x, &why)) {
+			wl_d3d8_external_send_direct(g_dev, &x, PRIM_LIST,
+						     LAID_TRIS * 3u);
+			wl_d3d8_external_end(g_dev);
+		} else {
+			g_ext_why = why ? why : 99u;
+		}
+		wl_d3d8_set_texture(g_dev, 1, NULL);
+	} else {
+		tss(0, WL_D3D8_TSS_ADDRESSU, 3);
+		tss(0, WL_D3D8_TSS_ADDRESSV, 3);
+		wl_d3d8_set_fvf(g_dev, FVF_XYZ);
+		wl_d3d8_draw_vertices_up(g_dev, PRIM_LIST, LAID_TRIS * 3u, VB,
+					 24);
+	}
+	wl_d3d8_set_texture(g_dev, 0, NULL);
+	wl_d3d8_present(g_dev);
+	(void)wl_d3d8_read_frame(g_dev, out, W, H);
+}
+
+TEST laid_by_gx_is_the_processors(void)
+{
+	unsigned int far = 0, shown = 0;
+
+	begin();
+	laid_fn(false, g_pic_old);
+	end();
+	begin();
+	laid_fn(true, g_pic_new);
+	ASSERT_EQ_FMT(0u, g_ext_why, "%u");
+	end();
+	for (size_t i = 0; i < sizeof(g_pic_old); i++) {
+		const int d = (int)g_pic_old[i] - (int)g_pic_new[i];
+
+		far += (i & 3u) != 3u && (d > 9 || d < -9);
+		shown += g_pic_new[i] != g_pic_new[i & 3u];
+	}
+	fprintf(stderr, "laid by GX: %u bytes shadowed, %u off by over 9\n",
+		shown, far);
+	ASSERT(shown > 10000u);
+	/* (one step of the picture's 5 bits a colour is 9) */
+	ASSERT_EQ_FMT(0u, far, "%u");
+	PASS();
+}
+
 SUITE(shadow_chain_suite)
 {
+	RUN_TEST(laid_by_gx_is_the_processors);
 	RUN_TEST(chain_is_the_old_draws);
 	RUN_TEST(chain_refusals);
 }

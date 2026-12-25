@@ -2018,6 +2018,82 @@ struct TestPlan {
 	struct ZgxPlanHead h;
 	uint32_t mine[3];
 };
+/*
+ * The reserve, with MEM2 under the floor throughout: a zone's plans all come
+ * back after a zone-in without the heap, and random makes and drops leave the
+ * reserve whole, with no plan over another.
+ */
+static void test_zgx_reserve(void)
+{
+	const uint32_t cap = 80u << 10;
+	struct ZgxPlans p;
+	uint32_t live[256] = { 0 }, rng = 12345, frame = 5000, bad = 0;
+	void *mem = aligned_alloc(32, cap);
+	int why;
+
+	check(mem != NULL, "zgx reserve: the test's memory");
+	zgx_plans_init(&p, (uint32_t)sizeof(struct TestPlan), 128u);
+	p.cap = cap;
+	g_probe_kb = gxroom_floor_kb() + ZGX_ROOM_KB - 1;
+	gxroom_probe = probe_kb;
+	zgx_plans_reserve(&p, mem, cap);
+	const uint32_t whole = p.runs->bytes, a0 = g_allocs;
+
+	/* the crowd's most: about 90 models, 330 submeshes, over five zones */
+	for (uint32_t z = 0; z < 5; ++z, ++frame) {
+		uint32_t made = 0;
+
+		for (uint32_t i = 0; i < 90; ++i)
+			made += zgx_plans_make(
+					&p, 0x10000000u + (z * 100 + i) * 16u,
+					i, 1, 1 + (i + z) % 6, frame,
+					&why) != NULL;
+		bad += made != 90 || p.live != 90;
+		zgx_plans_clear(&p);
+		bad += !p.runs || p.runs->bytes != whole || p.runs->next;
+	}
+	check(!bad && g_allocs == a0 && !p.refused[ZGXR_ROOM],
+	      "zgx reserve: under the floor every zone's plans made, no allocation, the reserve whole again after each zone-in");
+	/* each plan's submeshes filled with its own byte, checked at its end */
+	for (uint32_t n = 0; n < 20000; ++n) {
+		rng = rng * 1103515245u + 12345u;
+		const uint32_t i = rng >> 16 & 127u, nsub = rng >> 24 & 15u,
+			       model = 0x20000000u + i * 16u;
+		struct ZgxPlanHead *h = zgx_plans_find(&p, model, i, 1, frame);
+
+		if (h) {
+			const uint8_t *b = (const uint8_t *)(h + 1);
+
+			for (uint32_t k = sizeof(*h); k < live[i]; ++k)
+				bad += b[k - sizeof(*h)] != (uint8_t)(i + 1);
+			zgx_plans_drop(&p, h);
+			live[i] = 0;
+			continue;
+		}
+		h = zgx_plans_make(&p, model, i, 1, nsub, ++frame, &why);
+		if (!h)
+			continue;
+		live[i] = h->bytes;
+		memset(h + 1, (int)(i + 1), h->bytes - sizeof(*h));
+		bad += (uint8_t *)h < p.lo || (uint8_t *)h + h->bytes > p.hi;
+	}
+	zgx_plans_clear(&p);
+	check(!bad && g_allocs == a0 && p.runs && p.runs->bytes == whole &&
+		      !p.runs->next,
+	      "zgx reserve: 20000 random makes and drops, no plan over another, the reserve whole after");
+	/* full: with room the heap helps, and its blocks go back to it */
+	gxroom_probe = NULL;
+	p.cap = 1u << 20;
+	for (uint32_t i = 0; i < 60; ++i)
+		bad += !zgx_plans_make(&p, 0x30000000u + i * 16u, i, 1, 15,
+				       frame, &why);
+	check(!bad && g_allocs > a0, "zgx reserve: full, with room the heap's");
+	zgx_plans_clear(&p);
+	check(p.runs->bytes == whole && !p.runs->next && !p.live,
+	      "zgx reserve: the heap's blocks not taken into the reserve");
+	free(mem);
+}
+
 static void test_zgx_mem(void)
 {
 	char what[200];
@@ -2156,6 +2232,7 @@ static void test_zgx_mem(void)
 			      NULL &&
 		      p.live == 1,
 	      "zgx plans: made again after a zone-in");
+	test_zgx_reserve();
 	printf("zgx memory: made %llu, recycled %llu, evicted %llu, given back %llu (%llu KB), refused room %llu cap %llu; most %u KB\n",
 	       (unsigned long long)p.made, (unsigned long long)p.recycled,
 	       (unsigned long long)p.evicted, (unsigned long long)p.given,

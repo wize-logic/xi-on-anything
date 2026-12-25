@@ -38,3 +38,8 @@ int gxzone_box(uint32_t vb, uint32_t mem, uint32_t first, uint32_t prim,
  * resume (a box gxzone_box gave stays the box while it is the same)
  */
 uint32_t gxzone_gen(void);
+/*
+ * the vertices of a zone draw's entry (struct GfxNative.owner), nine host words
+ * each, for the caller to write over until the next call; NULL: no memory
+ */
+uint32_t *gxzone_words(const void *owner, uint32_t *n);

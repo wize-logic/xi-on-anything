@@ -47,8 +47,16 @@ static void snapshot(void)
 
 int xi_code_watched(void)
 {
+#ifdef FFXI_WII
+	/*
+	 * Only addons patch the code, and the Wii has none. The snapshot takes
+	 * 3 MB.
+	 */
+	return 1;
+#else
 	snapshot();
 	return g_snap != NULL;
+#endif
 }
 
 /* The translated function with the nearest entry at or below a code address. */

@@ -607,6 +607,11 @@ enum Scene {
 	S_TEX1,
 	S_PAL,
 	S_PALMIX,
+	/*
+	 * the palette's, another target drawn into after each actor's groups
+	 * (the player's silhouette)
+	 */
+	S_TARGET,
 	S_COUNT
 };
 static const char *const SCENES[S_COUNT] = { "lit",
@@ -620,14 +625,16 @@ static const char *const SCENES[S_COUNT] = { "lit",
 					     "the eye mode",
 					     "stage 1's texture by the actor",
 					     "the palette",
-					     "the palette and today's in turn" };
+					     "the palette and today's in turn",
+					     "another target between" };
 /*
  * whether the group is a palette group (its mesh drawn by the palette: struct
  * GfxNative.pal)
  */
 static int pal_of(enum Scene s, int a, int g)
 {
-	return s == S_PAL || (s == S_PALMIX && ((a + g) & 1) == 0);
+	return s == S_PAL || s == S_TARGET ||
+	       (s == S_PALMIX && ((a + g) & 1) == 0);
 }
 
 static int g_frame_no;
@@ -669,7 +676,7 @@ static struct Mix mix_of(enum Scene s, int actor, int g)
 		 * no stage 1's; one group lit with no
 		 * coordinate, the palette's begin refuses)
 		 */
-		if (s == S_PAL || s == S_PALMIX)
+		if (s == S_PAL || s == S_PALMIX || s == S_TARGET)
 			m.tex1 = 0,
 			m.tex0 = !(s == S_PAL && actor == 2 && g == 1);
 		return m;
@@ -1239,7 +1246,7 @@ static int whole_path(WlD3d8Device *dev, struct GxCpkt *c, enum Scene s, int a,
 		struct GfxNative skx[2];
 		int skinned = 0;
 		const unsigned int left = palskin_group(
-			dev, x, 0, 1, skx, &skinned, cp ? &hk : NULL);
+			dev, x, 0, 1, skx, &skinned, cp ? &hk : NULL, NULL);
 		if (left && c && c->pend)
 			cpkt_fell(c);
 		if (!left)
@@ -1372,13 +1379,13 @@ static void draw_group(WlD3d8Device *dev, enum DrawWay way, enum Scene s, int a,
 				      cpkt_glist(x, wl_d3d8_z4_rec_shape(
 							    rec->rec));
 			in.list = gl;
-			wl_d3d8_pkt_dry_next((++g_dry_n & 1u) != 0);
+			const unsigned int dry = (++g_dry_n & 1u) ? 1 : 2;
 			if (getenv("CPKT_DEBUG"))
 				printf("  dry draw: frame %d actor %d group %d dry %u open %d\n",
 				       g_frame_no, a, g,
 				       (g_dry_n + 1) & 1u ? 1u : 2u,
 				       wl_d3d8_pkt_open());
-			if (gl && wl_d3d8_cpkt_draw(dev, rec->rec, &in, &why)) {
+			if (gl && cpkt_ask(g_c, dev, rec, &in, dry, &why)) {
 				state_now_m(g_dry_state, pal);
 				wl_d3d8_cpkt_dry_half(dev, &in);
 				g_dry_half = arrays_now();
@@ -1467,6 +1474,24 @@ static void gx_touch(void)
 			   WL_GX_BL_INVSRCALPHA);
 }
 
+/* the game's silhouette target taken and given back */
+static void other_target(WlD3d8Device *dev)
+{
+	static const WlD3d8Image img = { .key = 9,
+					 .data_va = 0x60000,
+					 .format = 0x11229,
+					 .size = 3u << 24 | 63u << 12 | 63u };
+	const WlD3d8Viewport vp = { 0, 0, W, H, 0.0f, 1.0f };
+
+	wl_d3d8_set_render_target(dev, &img, NULL);
+	wl_d3d8_clear(dev, 0, NULL, 0xF0u, 0xFF102030u, 1.0f, 0);
+	wl_d3d8_set_render_target(dev, NULL, NULL);
+	wl_d3d8_set_viewport(dev, &vp);
+}
+
+/* FFXI_GX_CHARS_FAST bit 16 */
+static int g_retake;
+
 static void draw_scene(enum Scene s, enum DrawWay way, struct Run *run)
 {
 	memset(run, 0, sizeof(*run));
@@ -1481,6 +1506,7 @@ static void draw_scene(enum Scene s, enum DrawWay way, struct Run *run)
 	}
 	g_c = (struct GxCpkt *)calloc(1, sizeof(*g_c));
 	cpkt_init_a(g_c, 256u << 10, 64, 128, NULL);
+	g_c->retake = g_retake;
 	wl_d3d8_cpkt_reset();
 	wl_d3d8_z4_reset();
 	wl_d3d8_z4_enable(way != WAY_A);
@@ -1535,6 +1561,8 @@ static void draw_scene(enum Scene s, enum DrawWay way, struct Run *run)
 				 * the segment opened again)
 				 */
 				gx_touch();
+			if (s == S_TARGET && g == GROUPS - 1)
+				other_target(dev);
 		}
 		wl_d3d8_pkt_exit(dev, WL_D3D8_PKT_EXIT_PRESENT);
 		wl_d3d8_present(dev);
@@ -1644,8 +1672,11 @@ static uint64_t unarmed_sum(const WlD3d8CpktStats *cs)
  * every scene under the whole path's declaration (the console's), and two again
  * under an FVF (the device's vertex shader none)
  */
-static void test_scenes(void)
+static void test_scenes(int retake)
 {
+	g_retake = retake;
+	if (retake)
+		printf("(GX begun again for a hit that finds it changed:)\n");
 	for (int i = 0; i < S_COUNT + 2; ++i) {
 		const int s = i < S_COUNT ? i : i == S_COUNT ? S_LIT : S_MIX;
 
@@ -1701,6 +1732,9 @@ static void test_scenes(void)
 		 * unlit groups never hits, its lit ones each actor's own
 		 * record, made once the first frame has kept their sets)
 		 */
+		if (s == S_TARGET && !retake)
+			/* (each actor's first group refused) */
+			g_rb.hits += g_rb.refused;
 		check(s == S_TURN ?
 			      g_rb.hits == 0 :
 			      g_rb.hits >= (s == S_MIX ? (g_rb.groups -
@@ -1729,6 +1763,25 @@ static void test_scenes(void)
 			 "%s: every segment closed, the lazy word clear",
 			 SCENES[s]);
 		check(!wl_d3d8_pkt_open() && g_rb.pkt.lazy_exit == 0, what);
+		if (retake) {
+			/* (what is left: a texture's copy made again, lists) */
+			const uint64_t left = g_rb.bs.why[WL_D3D8_PKT_STATE] +
+					      g_rb.bs.why[WL_D3D8_PKT_TARGET];
+
+			printf("  retake: B %llu drawn, %llu left refused, C %llu drawn\n",
+			       (unsigned long long)g_rb.bs.retaken,
+			       (unsigned long long)left,
+			       (unsigned long long)g_rc.bs.retaken);
+			snprintf(
+				what, sizeof(what),
+				"%s: no hit refused for GX's state, begun again",
+				SCENES[s]);
+			check(s == S_TURN || (g_rb.bs.retaken > 0 && !left),
+			      what);
+		} else {
+			check(!g_rb.bs.retaken && !g_rc.bs.retaken,
+			      "the bit off: nothing begun again");
+		}
 		if (s == S_TOUCH)
 			check(g_rb.pkt.exits[WL_D3D8_PKT_EXIT_MOVED] > 0,
 			      "GX written between: the segment opened again (the epoch)");
@@ -2285,7 +2338,9 @@ int main(int argc, char **argv)
 		       (unsigned long long)g_rc.pkt.model_runs);
 		return 0;
 	}
-	test_scenes();
+	test_scenes(0);
+	test_scenes(1);
+	g_retake = 0;
 	test_unarmed();
 	test_store();
 	test_mutations();

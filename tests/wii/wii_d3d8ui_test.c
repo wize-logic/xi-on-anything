@@ -1060,10 +1060,12 @@ struct HcRec {
 	uint16_t zslot;
 };
 static struct ZpTab g_hc_tab;
-static struct HcRec g_hc_rec[32];
+enum { HC_ROOM = 512 };
+static struct HcRec g_hc_rec[HC_ROOM];
 static int g_hc_nrec;
 static uint32_t g_hc_epoch;
-static uint64_t g_hc_set_key[32], g_hc_set_val[32], g_hc_set_diff, g_hc_set_cmp;
+static uint64_t g_hc_set_key[HC_ROOM], g_hc_set_val[HC_ROOM], g_hc_set_diff,
+	g_hc_set_cmp;
 static int g_hc_nsets;
 /*
  * the light inputs of the whole path's packet (the lights as fill_lights gave
@@ -1174,7 +1176,7 @@ static void hc_scene_draw(const struct GfxDraw *d)
 	if (!g_hc_pend || !d->native || !d->native->nops)
 		return;
 	if (g_hc_pend_lkey && hc_set_half(g_hc_pend_lkey) < 0 &&
-	    g_hc_nsets < 32) {
+	    g_hc_nsets < HC_ROOM) {
 		g_hc_set_key[g_hc_nsets] = g_hc_pend_lkey;
 		g_hc_set_val[g_hc_nsets++] = hc_set_val(d);
 	} else if (g_hc_pend_lkey && g_hc_pend_cmp) {
@@ -1198,7 +1200,7 @@ static void hc_scene_draw(const struct GfxDraw *d)
 	for (int i = 0; i < g_hc_nrec && !r; ++i)
 		if (g_hc_rec[i].key == key)
 			r = &g_hc_rec[i];
-	if (!r && g_hc_nrec < 32)
+	if (!r && g_hc_nrec < HC_ROOM)
 		r = &g_hc_rec[g_hc_nrec++], z4_head_of(&r->head, d),
 		r->key = key;
 	if (!r)
@@ -1209,7 +1211,7 @@ static void hc_scene_draw(const struct GfxDraw *d)
 static struct D3d8CpktFns g_hc_fns = { &g_hc_tab, &g_hc_epoch, hc_set_half,
 				       hc_head,	  hc_run,      hc_arm,
 				       hc_taken,  hc_exit,     NULL,
-				       NULL };
+				       NULL,	  NULL };
 
 /*
  * a game's call that moves no state (LASTPIXEL set to its own value through the
@@ -1472,6 +1474,234 @@ static void cpkt_round2_checks(struct GfxNative *grp, void **ways)
 	}
 	d3d8_host_transform(2, keep);
 }
+
+/*
+ * FFXI_GX_CHARS_FAST bits 2 and 4: the walk's setters, the game's calls and
+ * groups in a random order, one hit in three drawn both ways and compared
+ */
+static void cpkt_hold_run(struct GfxNative *grp, uint32_t fast, uint32_t mut,
+			  struct D3d8CpktFront *d)
+{
+	static struct GfxPalStats pst;
+	static struct GfxPalSkin ps = { .st = &pst };
+	void *ways[4] = { NULL }, *keep = malloc(d3d8_state_bytes());
+	struct D3d8CpktFront f0, f1;
+	struct GfxNative pg = *grp;
+	uint32_t r = 0x9e3779b9u, view[16];
+	int scope = 0;
+	const int nrec = g_nrec;
+	const uint32_t vused = g_vused;
+
+	if (!keep)
+		return;
+	d3d8_state_save(keep);
+	zp_tab_init(&g_hc_tab);
+	memset(g_hc_rec, 0, sizeof(g_hc_rec));
+	g_hc_nrec = g_hc_nsets = 0;
+	pg.pal = &ps;
+	d3d8_host_get_transform(2, view);
+	d3d8_cpkt_hook(&g_hc_fns, 3, 0, 0);
+	d3d8_chars_fast(fast);
+	d3d8_cpkt_test_mutation(mut);
+	d3d8_cpkt_stats(&f0);
+	for (int k = 0; k < 30000; ++k) {
+		uint32_t w[26];
+
+		r ^= r << 13;
+		r ^= r >> 17;
+		r ^= r << 5;
+		const uint32_t v = r >> 8, on = v & 1;
+
+		switch (r & 63) {
+		case 0:
+			memset(w, 0, sizeof(w));
+			w[0] = on ? 3 : 1;
+			w[1] = w[2] = w[3] = fbits(on ? 0.25f : 0.5f);
+			w[17] = fbits(1.0f);
+			w[19] = fbits(100.0f);
+			w[21] = fbits(1.0f);
+			d3d8_host_light(v >> 1 & 1, w);
+			break;
+		case 1:
+			d3d8_host_light_enable(on, (int)(v >> 3 & 1));
+			break;
+		case 2:
+			d3d8_host_vs(on ? 0x112 : 0x152);
+			break;
+		case 3:
+			d3d8_host_tss(on, 1, 1 + (v >> 1 & 3));
+			break;
+		case 4:
+			game_call();
+			break;
+		case 5:
+			viewport(0, 0, on ? 640 : 320, 480);
+			break;
+		case 6:
+			view[12] = fbits((float)on);
+			d3d8_host_transform(2, view);
+			break;
+		case 7:
+			d3d8_host_rs(on ? 23 : 28, 1 + (v >> 1 & 1));
+			break;
+		case 8:
+			call(g_dev, D_SetRenderTarget, 2, g_bb, g_bbz);
+			viewport(0, 0, 640, 480);
+			break;
+		case 9: /* a scene a run is enough: most hits come after one */
+			if (v & 3)
+				break;
+			present_n(1);
+			break;
+		case 10:
+			d3d8_host_rs(60, v);
+			break;
+		case 11:
+			scope = !scope;
+			d3d8_chars_scope(scope);
+			break;
+		default:
+			(void)d3d8_chars_group(on ? &pg : grp, 2, 12,
+					       &ways[v >> 1 & 3]);
+		}
+	}
+	d3d8_cpkt_stats(&f1);
+	d3d8_cpkt_test_mutation(0);
+	d3d8_chars_fast(0);
+	d3d8_cpkt_hook(&g_hc_fns, 0, 0, 0);
+	if (scope)
+		d3d8_chars_scope(0);
+	for (int k = 0; k < 4; ++k)
+		d3d8_cpkt_ways_free(ways[k]);
+	game_call();
+	d3d8_state_load(keep);
+	free(keep);
+	g_nrec = nrec;
+	g_vused = vused;
+	d->hits = f1.hits - f0.hits;
+	d->held = f1.held - f0.held;
+	d->dry_compared = f1.dry_compared - f0.dry_compared;
+	d->dry_different = f1.dry_different - f0.dry_different;
+	memcpy(d->dry_first, f1.dry_first, sizeof(d->dry_first));
+}
+
+static void cpkt_hold_checks(struct GfxNative *grp)
+{
+	static struct D3d8CpktFront d[3];
+
+	cpkt_hold_run(grp, 0, 0, &d[0]);
+	cpkt_hold_run(grp, 6, 0, &d[1]);
+	cpkt_hold_run(grp, 6, 512, &d[2]);
+	printf("cpkt hold: off %llu hits, %llu held; on %llu hits, %llu held, %llu compared, %llu different%s%s\n",
+	       (unsigned long long)d[0].hits, (unsigned long long)d[0].held,
+	       (unsigned long long)d[1].hits, (unsigned long long)d[1].held,
+	       (unsigned long long)d[1].dry_compared,
+	       (unsigned long long)d[1].dry_different,
+	       d[1].dry_different ? ": " : "",
+	       d[1].dry_different ? d[1].dry_first : "");
+	CHECK(d[0].hits > 200 && !d[0].held && !d[0].dry_different,
+	      "cpkt hold: off, nothing held");
+	CHECK(d[1].held > 100 && d[1].dry_compared > 100 && !d[1].dry_different,
+	      "cpkt hold: a held hit's checks and packet the whole path's");
+	CHECK(d[1].hits == d[0].hits,
+	      "cpkt hold: the same groups hit with the checks held");
+	CHECK(d[2].dry_different > 0,
+	      "cpkt hold: a hold that ignores the lights and the stages caught");
+}
+
+/*
+ * FFXI_GX_CHARS_FAST bit 2: stage 1 set as the walk sets a reflection, its
+ * matrix another at every draw. Returns the hits of n groups past the first
+ * three.
+ */
+static uint32_t cpkt_cube_run(struct GfxNative *grp, int pal, uint32_t tex,
+			      uint32_t tci, uint32_t fast,
+			      struct D3d8CpktFront *d)
+{
+	static struct GfxPalStats pst;
+	static struct GfxPalSkin ps = { .st = &pst };
+	struct GfxNative pg = *grp;
+	struct D3d8CpktFront f0, f1;
+	void *ways = NULL, *keep = malloc(d3d8_state_bytes());
+	const int nrec = g_nrec;
+	const uint32_t vused = g_vused;
+	uint32_t m[16];
+
+	if (!keep)
+		return 0;
+	d3d8_state_save(keep);
+	d3d8_state_hold(keep, 1);
+	zp_tab_init(&g_hc_tab);
+	memset(g_hc_rec, 0, sizeof(g_hc_rec));
+	g_hc_nrec = g_hc_nsets = 0;
+	pg.pal = pal ? &ps : NULL;
+	d3d8_cpkt_hook(&g_hc_fns, 3, 0, 0);
+	d3d8_chars_fast(fast);
+	d3d8_host_tss(1, 1, 0x12);
+	d3d8_host_tss(1, 3, 2);
+	d3d8_host_tss(1, 4, 7);
+	d3d8_host_tss(1, 6, 2);
+	d3d8_host_tss(1, 0x18, 3);
+	d3d8_host_tss(1, 0xb, tci);
+	d3d8_host_texture(1, tex);
+	memset(m, 0, sizeof(m));
+	m[5] = m[10] = m[15] = fbits(1.0f);
+	d3d8_cpkt_stats(&f0);
+	for (int k = 0; k < 23; ++k) {
+		m[0] = fbits(1.0f + 0.01f * (float)k);
+		d3d8_host_transform(0x11, m);
+		if (k == 3)
+			d3d8_cpkt_stats(&f0);
+		(void)d3d8_chars_group(&pg, 2, 12, &ways);
+	}
+	d3d8_cpkt_stats(&f1);
+	d3d8_chars_fast(0);
+	d3d8_cpkt_hook(&g_hc_fns, 0, 0, 0);
+	d3d8_cpkt_ways_free(ways);
+	game_call();
+	d3d8_state_load(keep);
+	d3d8_state_hold(keep, 0);
+	free(keep);
+	g_nrec = nrec;
+	g_vused = vused;
+	d->dry_compared = f1.dry_compared - f0.dry_compared;
+	d->dry_different = f1.dry_different - f0.dry_different;
+	memcpy(d->dry_first, f1.dry_first, sizeof(d->dry_first));
+	/* (a hit the dry check takes is counted apart) */
+	return (uint32_t)(f1.hits - f0.hits + f1.dry - f0.dry);
+}
+
+static void cpkt_cube_checks(struct GfxNative *grp)
+{
+	enum { CUBE = 0x30001, FLAT = 0x10001 };
+	static struct D3d8CpktFront d, x;
+
+	call(g_dev, D_CreateCubeTexture, 6, 16, 1, 0, 21, 0, g_out);
+	const uint32_t cube = rd32(g_out);
+	const uint32_t flat = new_texture(16, 16, NULL);
+	const uint32_t on = cpkt_cube_run(grp, 1, cube, CUBE, 2, &d);
+
+	printf("cpkt cube: %u of 20 hits, %llu compared, %llu different%s%s\n",
+	       on, (unsigned long long)d.dry_compared,
+	       (unsigned long long)d.dry_different, d.dry_different ? ": " : "",
+	       d.dry_different ? d.dry_first : "");
+	CHECK(cube && on == 20,
+	      "cpkt cube: a turning cube a palette group does not sample hits (%u)",
+	      on);
+	CHECK(d.dry_compared && !d.dry_different,
+	      "cpkt cube: the hit's packet the whole path's (%llu compared)",
+	      (unsigned long long)d.dry_compared);
+	CHECK(!cpkt_cube_run(grp, 1, cube, CUBE, 0, &x),
+	      "cpkt cube: the bit off, the matrix is in the name");
+	CHECK(!cpkt_cube_run(grp, 1, flat, FLAT, 2, &x),
+	      "cpkt cube: a flat texture's matrix stays in the name");
+	CHECK(!cpkt_cube_run(grp, 1, flat, CUBE, 2, &x),
+	      "cpkt cube: a flat texture under a cube's coordinates too");
+	CHECK(!cpkt_cube_run(grp, 0, cube, CUBE, 2, &x),
+	      "cpkt cube: a group off the palette keeps its matrix");
+}
+
+#include "wii_d3d8ui_mesh.h"
 
 static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 {
@@ -2088,6 +2318,11 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 		CHECK(f1.hits == f0.hits + 1, "cpkt: slot 20 off again: a hit");
 	}
 	game_call();
+	if (getenv("CPKT_BENCH_MESH"))
+		cpkt_mesh_checks();
+	cpkt_hold_checks(grp);
+	cpkt_cube_checks(grp);
+	cpkt_mesh_checks();
 	d3d8_cpkt_hook(NULL, 0, 0, 0);
 	g_hook_scene_draw = NULL;
 	d3d8_cpkt_ways_free(ways);

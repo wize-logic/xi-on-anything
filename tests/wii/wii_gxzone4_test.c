@@ -3134,6 +3134,28 @@ static void test_zgx(void)
 		      gxn_cache_count(g_zgt.rc) == 0,
 	      "zgx room: the cache given back (its chunks freed, its slots alone)");
 	g_room_kb = gxroom_floor_kb() + ZGX_ROOM_KB - 1;
+	{
+		/* filled first, a cache refuses nothing under the floor */
+		struct GxnCache *c =
+			gxn_cache_new_lazy((uint32_t)sizeof(struct ZgtKey),
+					   (uint32_t)sizeof(struct GxnRecipe),
+					   256, 16, zgx_room_ok);
+		uint32_t got = 0, ch = 0;
+		uint64_t ref = 0;
+
+		check(c && gxn_cache_fill(c), "zgx reserve: every chunk made");
+		for (uint32_t k = 0; k < 500; ++k) {
+			struct ZgtKey key = { { k, 1, 2, 3 } };
+			int emptied = 0;
+
+			got += !gxn_cache_need(c) &&
+			       gxn_cache_add(c, &key, &emptied) != NULL;
+		}
+		gxn_cache_bytes(c, &ch, &ref);
+		check(got == 500 && ch == 12 && !ref,
+		      "zgx reserve: 500 recipes under the floor, none refused, 12 chunks");
+		gxn_cache_trim(c);
+	}
 	check(!gxroom_low() && zgx_room_low(),
 	      "zgx room: the band (gxroom's floor over, zonegx's under)");
 	rn = rr = 0;
@@ -5480,6 +5502,8 @@ static void test_cost(void)
 	}
 }
 
+#include "wii_zgx_own_test.h"
+
 int main(int argc, char **argv)
 {
 	rt_guest_base = (unsigned char *)calloc(1, MEM);
@@ -5507,9 +5531,16 @@ int main(int argc, char **argv)
 		       (unsigned long long)r.z4.runs, r.old_path);
 		return 0;
 	}
+	if (argc == 2 && !strcmp(argv[1], "own")) {
+		test_own();
+		printf("gxzone4-test (own): %d checks, %d failed\n", g_checks,
+		       g_fails);
+		return g_fails != 0;
+	}
 	if (argc == 2 && !strcmp(argv[1], "zgx")) {
 		test_zgx();
 		test_market_lights();
+		test_own();
 		printf("gxzone4-test (zgx): %d checks, %d failed\n", g_checks,
 		       g_fails);
 		return g_fails != 0;

@@ -17,6 +17,8 @@
  *   the vertex buffer, at most 1501 a mesh, one DrawPrimitiveUP a mesh
  *   (f_1000cd00);
  * - the device put back.
+ * The shadow a character casts, its own shape in a texture, takes the same walk
+ * (gs_cast below).
  * Here the same, in the x86's order: each x87 result rounded as the guest's
  * control word says (gs_fr), kept from fusing into the next add
  * (GS_FP_KEEP), the same summation orders, ftol's truncation and the same
@@ -70,6 +72,8 @@ struct GsAddr {
 	 * buffer)
 	 */
 	uint32_t verts;
+	/* gs_cast's three scale floats, the offsets it adds 12 bytes before */
+	uint32_t cast_scale;
 	/*
 	 * the lever shadowbox: 0 every mesh walked; 1 a mesh whose box lies
 	 * wholly where the fade is 0 skipped (the y test: exact); 2 also one
@@ -89,6 +93,8 @@ enum {
 	GS_TRI_BYTES = 3 * GS_VERT_BYTES,
 	GS_FVF = 0x142,
 };
+
+struct GsWalk;
 
 /*
  * the device's calls, in the game's order (each what the x86 calls through the
@@ -122,6 +128,11 @@ struct GsOps {
 	 * (level 1). NULL: the level taken as asked
 	 */
 	int (*foot)(void *u);
+	/*
+	 * gs_cast: the ground given to GX, which lays the shadow itself (the
+	 * matrix in w->m). 0 not, or NULL: gs_cast projects the triangles.
+	 */
+	int (*lay)(void *u, struct GsWalk *w, uint32_t mgr, uint32_t pos);
 };
 
 struct GsStats {
@@ -390,20 +401,18 @@ struct GsWalk {
 	const float *m;
 	uint32_t self;
 	int box;
+	int cast; /* gs_cast's triangles, not gs_ground's */
 	uint32_t cull; /* the x86's: 0 CCW set, 1 CW */
 	uint32_t seen, set; /* the last world the game would set, and set */
+	/* each mesh given here instead */
+	void (*each)(struct GsWalk *w, uint32_t inst, uint32_t mesh);
 };
 
-/* R = inst x M, each product and sum rounded as the x86 does */
-static void gs_inst_matrix(unsigned int cw, uint32_t inst, const float *m,
-			   float r[16])
+/* r = a x b, each product and sum rounded as the x86 does */
+static void gs_mat_mul(unsigned int cw, const float *a, const float *b,
+		       float r[16])
 {
-	for (int i = 0; i < 4; ++i) {
-		float row[4];
-
-		for (int k = 0; k < 4; ++k)
-			row[k] = rdf32(inst + 16u * (uint32_t)i +
-				       4u * (uint32_t)k);
+	for (int i = 0; i < 4; ++i)
 		for (int j = 0; j < 4; ++j) {
 			double acc = 0.0;
 
@@ -411,12 +420,35 @@ static void gs_inst_matrix(unsigned int cw, uint32_t inst, const float *m,
 				acc = gs_fr(
 					cw,
 					acc + gs_fr(cw,
-						    (double)row[k] *
-							    (double)m[4 * k +
+						    (double)a[4 * i + k] *
+							    (double)b[4 * k +
 								      j]));
 			r[4 * i + j] = (float)acc;
 		}
-	}
+}
+
+static void gs_inst_matrix(unsigned int cw, uint32_t inst, const float *m,
+			   float r[16])
+{
+	float in[16];
+
+	for (uint32_t k = 0; k < 16; ++k)
+		in[k] = rdf32(inst + 4u * k);
+	gs_mat_mul(cw, in, m, r);
+}
+
+/* the triangle's normal through R points down; a NaN does not, as fcomp/je */
+static int gs_faces_down(unsigned int cw, const float r[16], uint32_t nrm,
+			 uint32_t tri)
+{
+	float nv[3];
+
+	gs_point(nrm + 12u * (rd16(tri + 6u) & 0x7fffu), nv);
+	double d = gs_fr(cw, (double)r[9] * (double)nv[2]);
+
+	d = gs_fr(cw, d + gs_fr(cw, (double)r[5] * (double)nv[1]));
+	d = gs_fr(cw, d + gs_fr(cw, (double)r[1] * (double)nv[0]));
+	return d > 0.0;
 }
 
 /*
@@ -427,16 +459,9 @@ static int gs_tri(const struct GsWalk *w, const float r[16], uint32_t vtx,
 		  uint32_t nrm, uint32_t tri, uint32_t out)
 {
 	const unsigned int cw = w->cw;
-	float nv[3];
 
 	w->st->tested++;
-	gs_point(nrm + 12u * (rd16(tri + 6u) & 0x7fffu), nv);
-	double d = gs_fr(cw, (double)r[9] * (double)nv[2]);
-
-	d = gs_fr(cw, d + gs_fr(cw, (double)r[5] * (double)nv[1]));
-	d = gs_fr(cw, d + gs_fr(cw, (double)r[1] * (double)nv[0]));
-	/* facing down; a NaN kept, as the x86's fcomp/je */
-	if (d > 0.0)
+	if (!w->cast && gs_faces_down(cw, r, nrm, tri))
 		return 0;
 	const uint32_t idx[3] = { rd16(tri) & 0x7fffu, rd16(tri + 2u) & 0x3fffu,
 				  rd16(tri + 4u) & 0x3fffu };
@@ -447,13 +472,15 @@ static int gs_tri(const struct GsWalk *w, const float r[16], uint32_t vtx,
 
 		gs_point(vtx + 12u * idx[k], p);
 		/*
-		 * The first pass's order (vertex 1's zyx, the others' xzy)
-		 * decides the sign. The second (vertex 1: xzy; the others: zyx
-		 * when negative, else xzy) gives the values kept.
+		 * The first pass's order decides the sign, the second's gives
+		 * the values kept. gs_ground's: vertex 1 zyx, the others xzy;
+		 * then vertex 1 xzy, the others zyx when negative, else xzy.
+		 * gs_cast's: zyx; then vertex 0 as gs_ground's, the others the
+		 * other way round.
 		 */
-		const double y1 = gs_dot(cw, r, 1, p, k == 1);
+		const double y1 = gs_dot(cw, r, 1, p, w->cast || k == 1);
 		const int neg = y1 < 0.0;
-		const int zyx = k == 1 ? 0 : neg;
+		const int zyx = !k ? neg : w->cast ? !neg : k == 1 ? 0 : neg;
 		const double uu = gs_dot(cw, r, 0, p, zyx);
 		const double yy = gs_dot(cw, r, 1, p, zyx);
 		const double vv = gs_dot(cw, r, 2, p, zyx);
@@ -462,6 +489,9 @@ static int gs_tri(const struct GsWalk *w, const float r[16], uint32_t vtx,
 		wrf32(out + GS_VERT_BYTES * (uint32_t)k + 20u, (float)vv);
 		y[k] = neg ? -yy : yy;
 	}
+	/* the grey at the actor's height, and what a yalm takes off it */
+	const uint32_t dark = w->cast ? 0x40u : 0x60u;
+	const double fade = w->cast ? 32.0 : 48.0;
 	uint32_t a[3];
 	int under = 0;
 
@@ -471,8 +501,8 @@ static int gs_tri(const struct GsWalk *w, const float r[16], uint32_t vtx,
 		 * 44,739,244 gives 0x80000020, clamped.
 		 */
 		int32_t v =
-			(int32_t)(0x60u - (uint32_t)gs_ftol(
-						  cw, gs_fr(cw, y[k] * 48.0)));
+			(int32_t)(dark - (uint32_t)gs_ftol(
+						 cw, gs_fr(cw, y[k] * fade)));
 		if (v < 0) {
 			v = 0;
 			under++;
@@ -549,6 +579,11 @@ static void gs_cell(struct GsWalk *w, uint32_t blk)
 			if (w->self == rd32(inst + 0xbcu) || rd16(mesh + 0xeu))
 				continue;
 			st->models++;
+			if (w->each) {
+				w->seen = w->set = inst;
+				w->each(w, inst, mesh);
+				continue;
+			}
 			if (w->box) {
 				w->seen = inst;
 				st->boxed++;
@@ -572,6 +607,75 @@ static void gs_cell(struct GsWalk *w, uint32_t blk)
 		}
 		blk = rd32(e);
 	}
+}
+
+/*
+ * The meshes of the 3 x 3 cells around pos. Leaves the culling in w->cull
+ * and the device's world as the game's walk does.
+ */
+static void gs_parts(struct GsWalk *w, uint32_t mgr, uint32_t pos)
+{
+	const unsigned int cw = w->cw;
+	/* (f_10168f10) */
+	const uint32_t parts = rd32(mgr + 0x178u + 0x60u) ? mgr + 0x178u + 8u :
+							    0;
+
+	if (!parts)
+		return;
+	w->self = rd32(mgr + 0x17cu);
+	const int32_t gx =
+		gs_ftol(cw, gs_fr(cw, gs_fr(cw, (double)rdf32(parts + 0x38u) +
+							(double)rdf32(pos)) *
+					      0.25));
+	const int32_t gz = gs_ftol(
+		cw, gs_fr(cw, gs_fr(cw, (double)rdf32(parts + 0x3cu) +
+						(double)rdf32(pos + 8)) *
+				      0.25));
+	const int32_t nx = (int32_t)rd32(parts + 0x40u),
+		      nz = (int32_t)rd32(parts + 0x44u);
+	/*
+	 * (each end clamped as the x86 does: below 0 to 0, else to at
+	 * most the last cell)
+	 */
+#define GS_CLAMP(v, n) ((v) < 0 ? 0 : (v) > (n) - 1 ? (n) - 1 : (v))
+	/*
+	 * (the x86's add and sub wrap: at ftol's 0x80000000 the cell -1
+	 * is 0x7fffffff; in uint32_t, not int32_t's overflow, which GCC
+	 * may assume away)
+	 */
+#define GS_ADD(v, d) ((int32_t)((uint32_t)(v) + (uint32_t)(d)))
+	const int32_t x0 = GS_CLAMP(GS_ADD(gx, -1), nx),
+		      x1 = GS_CLAMP(GS_ADD(gx, 1), nx),
+		      z0 = GS_CLAMP(GS_ADD(gz, -1), nz),
+		      z1 = GS_CLAMP(GS_ADD(gz, 1), nz);
+#undef GS_ADD
+#undef GS_CLAMP
+	const uint32_t cells = rd32(parts + 0x58u);
+	const uint32_t cols = rd32(parts + 0x40u);
+
+	for (int32_t z = z0; z <= z1; ++z)
+		for (int32_t x = x0; x <= x1; ++x)
+			gs_cell(w, rd32(cells + 4u * (cols * (uint32_t)z +
+						      (uint32_t)x)));
+	if (w->seen != w->set)
+		/*
+		 * The box skipped the last mesh, whose world the game would
+		 * have set.
+		 */
+		w->o->world(w->o->u, w->seen);
+}
+
+/* whether the box may also skip what lies outside the texture (struct GsOps) */
+static int gs_box_level(const struct GsAddr *ad, const struct GsOps *o,
+			struct GsStats *st)
+{
+	if (ad->box == 3)
+		return 2;
+	if (ad->box != 2 || !o->foot)
+		return ad->box;
+	if (o->foot(o->u))
+		return st->foot_yes++, 2;
+	return st->foot_no++, 1;
 }
 
 /*
@@ -611,8 +715,6 @@ static int gs_ground(const struct GsAddr *ad, uint32_t mgr, uint32_t pos,
 	o->tss(u, 0, 17, 1); /* MINFILTER POINT */
 	o->tss(u, 0, 16, 1); /* MAGFILTER POINT */
 	o->rs(u, 22, 3); /* CULLMODE CCW */
-	uint32_t cull = 0; /* (the x86's: 0 CCW set, 1 CW) */
-
 	o->rs(u, 14, 0); /* ZWRITEENABLE */
 	const int near_ = rd8(mgr + 0x39598u) != 0;
 	uint32_t proj[16];
@@ -623,16 +725,8 @@ static int gs_ground(const struct GsAddr *ad, uint32_t mgr, uint32_t pos,
 	} else
 		o->rs(u, 47, rd32(ad->zbias)); /* (f_101789d0: D3DRS_ZBIAS) */
 	o->vs(u, GS_FVF);
-	int box = ad->box;
+	const int box = gs_box_level(ad, o, st);
 
-	if (box == 3)
-		box = 2;
-	else if (box == 2 && o->foot) {
-		const int exact = o->foot(u);
-
-		box = exact ? 2 : 1;
-		exact ? st->foot_yes++ : st->foot_no++;
-	}
 	/* M (row-major, D3D's row vectors) */
 	float m[16] = { 0 };
 
@@ -643,60 +737,11 @@ static int gs_ground(const struct GsAddr *ad, uint32_t mgr, uint32_t pos,
 	m[12] = (float)gs_fr(cw, gs_fr(cw, (double)np0 * (double)s) + 0.5);
 	m[13] = (float)gs_fr(cw, 0.0 + (double)np1);
 	m[14] = (float)gs_fr(cw, gs_fr(cw, (double)np2 * (double)s) + 0.5);
-	/* the parts (f_10168f10) */
-	const uint32_t parts = rd32(mgr + 0x178u + 0x60u) ? mgr + 0x178u + 8u :
-							    0;
-	if (parts) {
-		const uint32_t self = rd32(mgr + 0x17cu);
-		/*
-		 * the last mesh's world the game would set, and the last set
-		 * (the box skips some)
-		 */
-		uint32_t seen = 0, set = 0;
-		const int32_t gx = gs_ftol(
-			cw, gs_fr(cw, gs_fr(cw, (double)rdf32(parts + 0x38u) +
-							(double)rdf32(pos)) *
-					      0.25));
-		const int32_t gz = gs_ftol(
-			cw,
-			gs_fr(cw, gs_fr(cw, (double)rdf32(parts + 0x3cu) +
-						    (double)rdf32(pos + 8)) *
-					  0.25));
-		const int32_t w = (int32_t)rd32(parts + 0x40u),
-			      h = (int32_t)rd32(parts + 0x44u);
-		/*
-		 * (each end clamped as the x86 does: below 0 to 0, else to at
-		 * most the last cell)
-		 */
-#define GS_CLAMP(v, n) ((v) < 0 ? 0 : (v) > (n) - 1 ? (n) - 1 : (v))
-		/*
-		 * (the x86's add and sub wrap: at ftol's 0x80000000 the cell -1
-		 * is 0x7fffffff; in uint32_t, not int32_t's overflow, which GCC
-		 * may assume away)
-		 */
-#define GS_ADD(v, d) ((int32_t)((uint32_t)(v) + (uint32_t)(d)))
-		const int32_t x0 = GS_CLAMP(GS_ADD(gx, -1), w),
-			      x1 = GS_CLAMP(GS_ADD(gx, 1), w),
-			      z0 = GS_CLAMP(GS_ADD(gz, -1), h),
-			      z1 = GS_CLAMP(GS_ADD(gz, 1), h);
-#undef GS_ADD
-#undef GS_CLAMP
-		const uint32_t cells = rd32(parts + 0x58u);
-		const uint32_t cols = rd32(parts + 0x40u);
-		struct GsWalk wk = { ad, o, st, cw, m, self, box, cull, 0, 0 };
+	struct GsWalk wk = {
+		.ad = ad, .o = o, .st = st, .cw = cw, .m = m, .box = box
+	};
 
-		for (int32_t z = z0; z <= z1; ++z)
-			for (int32_t x = x0; x <= x1; ++x)
-				gs_cell(&wk,
-					rd32(cells + 4u * (cols * (uint32_t)z +
-							   (uint32_t)x)));
-		cull = wk.cull;
-		seen = wk.seen;
-		set = wk.set;
-		if (seen != set)
-			/* (the game's last world set, as the device is left) */
-			o->world(u, seen);
-	}
+	gs_parts(&wk, mgr, pos);
 	if (o->end)
 		o->end(u);
 	o->rs(u, 137, 1);
@@ -709,6 +754,138 @@ static int gs_ground(const struct GsAddr *ad, uint32_t mgr, uint32_t pos,
 	else
 		o->rs(u, 47, rd32(ad->zbias_end));
 	return 1;
+}
+
+/* gs_cast's M: the ground around pos turned to face the light, 0 to 1 */
+static void gs_cast_matrix(const struct GsAddr *ad, uint32_t pos,
+			   uint32_t light, unsigned int cw, float m[16])
+{
+	const uint32_t scale = ad->cast_scale, off = scale - 12u;
+	const float turn = (float)gs_fr(cw, atan2(-(double)rdf32(light),
+						  (double)rdf32(light + 8u)));
+	const float c = (float)gs_fr(cw, cos((double)turn));
+	const double s = gs_fr(cw, sin((double)turn));
+	const float one[16] = { [0] = 1, [5] = 1, [10] = 1, [15] = 1 };
+	const float move[16] = { 1,
+				 0,
+				 0,
+				 0,
+				 0,
+				 1,
+				 0,
+				 0,
+				 0,
+				 0,
+				 1,
+				 0,
+				 -rdf32(pos),
+				 -rdf32(pos + 4u),
+				 -rdf32(pos + 8u),
+				 1 };
+	const float turned[16] = { c,	     0, (float)-s, 0, 0, 1, 0, 0,
+				   (float)s, 0, c,	   0, 0, 0, 0, 1 };
+	const float sized[16] = { rdf32(scale),
+				  0,
+				  0,
+				  0,
+				  0,
+				  rdf32(scale + 4u),
+				  0,
+				  0,
+				  0,
+				  0,
+				  rdf32(scale + 8u),
+				  0,
+				  0,
+				  0,
+				  0,
+				  1 };
+	const float middle[16] = { 1,
+				   0,
+				   0,
+				   0,
+				   0,
+				   1,
+				   0,
+				   0,
+				   0,
+				   0,
+				   1,
+				   0,
+				   rdf32(off),
+				   rdf32(off + 4u),
+				   rdf32(off + 8u),
+				   1 };
+	float a[16], b[16];
+
+	gs_mat_mul(cw, one, move, a);
+	gs_mat_mul(cw, a, turned, b);
+	gs_mat_mul(cw, b, sized, a);
+	gs_mat_mul(cw, a, middle, m);
+}
+
+/*
+ * f_101843d0(mgr; pos, light, texture, size), the PC's KO_ShadowMappingSummon:
+ * the actor's own shape, drawn into the texture just before, laid on the ground
+ * away from the light. The PC draws it for every actor near enough when the
+ * Config asks for real shadows. gs_ground's walk with another M, a triangle
+ * kept whichever way it faces, and a grey of 0x40 - 32 |y|.
+ */
+static void gs_cast(const struct GsAddr *ad, uint32_t mgr, uint32_t pos,
+		    uint32_t light, uint32_t tex, uint32_t size_bits,
+		    unsigned int cw, const struct GsOps *o, struct GsStats *st)
+{
+	const double size = (double)gs_u2f(size_bits);
+	const float s = size == 0.0 ? 1.0f : (float)gs_fr(cw, 1.0 / size);
+	void *u = o->u;
+	float m[16];
+
+	st->calls++;
+	wrf32(ad->cast_scale, s);
+	wrf32(ad->cast_scale + 8u, s);
+	o->rs(u, 137, 0); /* D3DRS_LIGHTING */
+	o->rs(u, 27, 1); /* ALPHABLENDENABLE */
+	o->rs(u, 19, 1); /* SRCBLEND ZERO */
+	o->rs(u, 20, 4); /* DESTBLEND INVSRCCOLOR */
+	o->rs(u, 15, 0); /* ALPHATESTENABLE */
+	o->rs(u, 28, 0); /* FOGENABLE */
+	o->rs(u, 22, 3); /* CULLMODE CCW */
+	o->rs(u, 14, 0); /* ZWRITEENABLE */
+	const int near_ = rd8(mgr + 0x39598u) != 0;
+	uint32_t proj[16];
+
+	if (near_) {
+		o->proj_get(u, proj);
+		o->near_proj(u, mgr);
+	} else
+		o->rs(u, 47, rd32(ad->zbias)); /* ZBIAS */
+	o->tss(u, 0, 17, 2); /* MINFILTER LINEAR */
+	o->tss(u, 0, 16, 2); /* MAGFILTER LINEAR */
+	o->tex(u, 0, tex);
+	o->vs(u, GS_FVF);
+	gs_cast_matrix(ad, pos, light, cw, m);
+	struct GsWalk wk = { .ad = ad,
+			     .o = o,
+			     .st = st,
+			     .cw = cw,
+			     .m = m,
+			     .box = gs_box_level(ad, o, st),
+			     .cast = 1 };
+
+	if (!o->lay || !o->lay(u, &wk, mgr, pos))
+		gs_parts(&wk, mgr, pos);
+	if (o->end)
+		o->end(u);
+	o->rs(u, 137, 1);
+	o->rs(u, 27, 0);
+	o->rs(u, 15, 1);
+	o->rs(u, 28, 0);
+	o->rs(u, 22, 1);
+	o->rs(u, 14, 1);
+	if (near_)
+		o->proj_set(u, proj);
+	else
+		o->rs(u, 47, rd32(ad->zbias_end));
 }
 
 /*

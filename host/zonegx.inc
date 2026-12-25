@@ -46,12 +46,15 @@
 #if defined(NUI_BUILT)
 #define ZGX_BUILT 1
 #include "gfx.h"
+#include "gfx_gx.h"
 #include "gx_native.h"
 #include "hitclock_probe.h"
 #include "wl/platform/gx_shadow.h" /* (wl_gx_shadow_epoch) */
 #include "xbox/d3d8/device/device.h"
 /* (the room rule and the plans by model: zonegx's run-time memory) */
 #include "zgx_mem.h"
+#include "zgx_own.h"
+#include <malloc.h>
 #include <stddef.h>
 
 extern int gxworld_in_body; /* (gxworld.c's, below) */
@@ -250,6 +253,9 @@ struct ZgRec {
 
 static struct {
 	int want, on, dry_every, log, mode, market;
+	/* the town's own light (host/zgx_own.h), NULL off; 1: checked */
+	struct ZgxOwnStore *own;
+	int own_dry;
 	uint32_t frame_decided;
 	int frame_on; /* this frame's zone native (decided at its first pick) */
 	int frame_fell; /* this frame fell back: the rest the d3d8 path's */
@@ -323,6 +329,13 @@ static struct {
 			zone_plan, zone_look, box_skip, box_inside;
 		uint64_t tail_ways, tail_whole, tail_nodraw;
 		uint64_t market_point, market_bright, market_refs;
+		/*
+		 * the town's own light: pieces drawn from kept colours; lit,
+		 * their vertices and time; no room in the block; refused
+		 */
+		uint64_t own_draws, own_lit, own_verts, own_ns, own_full,
+			own_refused;
+		uint32_t own_worst;
 		/*
 		 * binds kept (no lookup) and refused by the touch; light sends:
 		 * the normal matrix alone, nothing (the same normal rows);
@@ -560,6 +573,82 @@ static int zg_market_why(unsigned int why)
 {
 	return why == WL_D3D8_FFWHY_POINT_ATTEN ||
 	       why == WL_D3D8_FFWHY_BRIGHT_INEXACT;
+}
+
+/* the instance's part of its pieces' keys, made at the first that asks */
+struct ZgOwnKeys {
+	int made;
+	uint64_t place;
+	struct D3d8OwnLamps lamps;
+	/* the piece's last asked for: its light, and the lamps that reach it */
+	uint64_t light;
+	uint32_t which;
+};
+/* a recipe key's flags for a draw whose light is in its colours */
+enum { ZG_OWN = 32 };
+
+/*
+ * the list of the piece x with the light it has now, in its colours. *place is
+ * its key; *ours: the list, or one is to be made with no need to ask GX
+ */
+static struct ZgxOwn *zg_own_find(struct ZgOwnKeys *i,
+				  const struct D3d8ZgxOwe *o,
+				  const struct GfxNative *x, uint32_t shape,
+				  uint64_t *place, int *ours)
+{
+	float world[16];
+	uint64_t key;
+
+	if (!i->made) {
+		d3d8_own_lamps(o->sun_slot, g_zg.sun_has ? g_zg.sunw : NULL,
+			       g_zg.seg.pass, &i->lamps);
+		i->place = 0x811c9dc59e3779b9ull;
+		for (int k = 0; k < 16; ++k)
+			i->place = zgx_own_mix(i->place, o->world[k]);
+		i->made = 1;
+	}
+	key = zgx_own_mix(i->place, x->vtx_key);
+	key = zgx_own_mix(key, x->nverts << 8 | shape);
+	key = zgx_own_mix(key, g_zg.seg.pass);
+	*place = key;
+	memcpy(world, o->world, sizeof(world));
+	i->light = d3d8_own_reach(&i->lamps, world, x->box, &i->which);
+	return zgx_own_find(g_zg.own, key, i->light, wl_gx_frame_index(), ours);
+}
+
+/* that list made: the vertices read, lit by the processor and recorded */
+static struct ZgxOwn *zg_own_make(const struct D3d8ZgxOwe *o, const float *wv,
+				  const struct GfxNative *x, uint32_t prim,
+				  uint64_t place, const struct ZgOwnKeys *i,
+				  uint32_t tag, int refused)
+{
+	const uint64_t t0 = rt_monotonic_ns();
+	const uint32_t room =
+		wl_d3d8_zgx_own_room(g_zg.dev, tag, prim, x->nverts);
+	uint32_t n = 0, worst = 0, *w;
+	struct ZgxOwn *e;
+
+	if (!room)
+		return g_zg.n.own_refused++, (struct ZgxOwn *)NULL;
+	e = zgx_own_make(g_zg.own, place, i->light, room, x->nverts,
+			 wl_gx_frame_index(), refused);
+	if (!e)
+		return g_zg.n.own_full++, (struct ZgxOwn *)NULL;
+	w = gxzone_words(x->owner, &n);
+	if (!w ||
+	    d3d8_zgx_own_light(o, g_zg.own_dry ? wv : NULL, i->which, w, n,
+			       &worst) ||
+	    !wl_d3d8_zgx_own_record(g_zg.dev, tag, prim, w, n,
+				    zgx_own_mem(g_zg.own, e), room, &e->gl)) {
+		zgx_own_drop(g_zg.own, e);
+		return g_zg.n.own_refused++, (struct ZgxOwn *)NULL;
+	}
+	if (worst > g_zg.n.own_worst)
+		g_zg.n.own_worst = worst;
+	g_zg.n.own_lit++;
+	g_zg.n.own_verts += n;
+	g_zg.n.own_ns += rt_monotonic_ns() - t0;
+	return e;
 }
 
 /*
@@ -1174,6 +1263,11 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 	v.blend_last = rd32(mgr + MGR_BLEND),
 	v.ts_last = rd32(mgr + MGR_TWOSIDED);
 	uint32_t k = 0, grp = grp0;
+	/* (a piece that moves would be lit again at every frame) */
+	const int own_ok = g_zg.own && !moving;
+	struct ZgOwnKeys own_keys;
+
+	own_keys.made = 0;
 	/*
 	 * PS2 DrawBGModel continues a visible group with the same setup.
 	 * Compare the complete GX key. Each group still binds its texture.
@@ -1474,6 +1568,14 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					     0))
 				ZG_FALL(ZF_SHAPE, WL_HC_ZGXSET);
 			struct ZgSet *set = NULL;
+			const uint32_t shape = prim | (gpu ? 8u : 0u);
+			struct ZgxOwn *own = NULL;
+			uint64_t place = 0;
+			/*
+			 * the light is in the list's colours, unlit to GX (2:
+			 * GX refused it now)
+			 */
+			int by_own = 0;
 			if (lit) {
 				set = (struct ZgSet *)g_zg.held_set;
 				if (!set || set->key != g_zg.lkey ||
@@ -1498,8 +1600,15 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					/* (the clock's mark) */
 					g_zg.n.set_hits++, set->ref = 1,
 							   set->frame = g_frame;
+				/* (none kept: no lamps, nothing to look up) */
+				if (!set && own_ok && g_zg.own->live)
+					own = zg_own_find(&own_keys, o, x,
+							  shape, &place,
+							  &by_own);
 			}
 			HC_END(WL_HC_ZGXSET);
+relight:;
+			const int glit = lit && !by_own;
 			struct ZgKey key;
 			struct ZgRec *rec = NULL;
 
@@ -1509,7 +1618,9 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			key.addru = at.addru, key.addrv = at.addrv,
 			key.tex_kind = gpu ? p->kind : 0;
 			key.zbias = at.rs47;
-			key.flags = zg_set_flags(set ? &set->m : NULL, nz);
+			key.flags =
+				by_own ? (uint8_t)ZG_OWN :
+					 zg_set_flags(set ? &set->m : NULL, nz);
 			/*
 			 * a light set not kept made alone, by the device's
 			 * light step, where a recipe of the draw's key and the
@@ -1517,7 +1628,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			 * passed every refusal before the light step); else, or
 			 * no such recipe, made whole
 			 */
-			if (__builtin_expect(lit && !set, 0)) {
+			if (__builtin_expect(glit && !set, 0)) {
 				if (gxn_cache_count(g_zg.recipes)) {
 					WlD3d8ZgxMat lm;
 					HC_BEGIN(WL_HC_ZGXLMAKE);
@@ -1542,6 +1653,12 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 						 */
 						g_zg.n.lmade_why[w]++;
 						g_zg.n.made_why[w]++;
+						if (own_ok &&
+						    w == WL_D3D8_ZGX_CPULIT) {
+							HC_END(WL_HC_ZGXLMAKE);
+							by_own = 2;
+							goto relight;
+						}
 						ZG_FALL(ZF_MADE,
 							WL_HC_ZGXLMAKE);
 					}
@@ -1566,7 +1683,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 				}
 			}
 			HC_BEGIN(WL_HC_ZGXREC);
-			if (!lit || set) {
+			if (!glit || set) {
 				if (!rec) {
 					if (last_rec && !memcmp(&last_key, &key,
 								sizeof(key)))
@@ -1580,7 +1697,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			/* A miss can clear the cache while making a recipe. */
 			last_rec = rec;
 			HC_END(WL_HC_ZGXREC);
-			if (__builtin_expect(!rec || (lit && !set), 0)) {
+			if (__builtin_expect(!rec || (glit && !set), 0)) {
 				/*
 				 * cold: State settled to this draw's values,
 				 * the draw built, the device's derivation
@@ -1599,7 +1716,8 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					ZG_FALL(ZF_ROOM, WL_HC_ZGXMAKE);
 				}
 				const unsigned int w = d3d8_zgx_make(
-					&at, prim, count, &m, market);
+					&at, prim, count, &m,
+					by_own ? D3D8_ZGX_OWN : market);
 				made_k = 1;
 				/*
 				 * (the device's stage 0 given the draw's: bound
@@ -1613,9 +1731,15 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 				g_zg.env_dirty = 1;
 				if (w) {
 					g_zg.n.made_why[zg_why(w)]++;
+					if (own_ok && !by_own && lit &&
+					    w == WL_D3D8_ZGX_CPULIT) {
+						HC_END(WL_HC_ZGXMAKE);
+						by_own = 2;
+						goto relight;
+					}
 					ZG_FALL(ZF_MADE, WL_HC_ZGXMAKE);
 				}
-				if (lit) {
+				if (glit) {
 					set = zg_set_for(x, o->world, &m, 1);
 					key.flags = zg_set_flags(&m, nz);
 				}
@@ -1663,8 +1787,31 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			HC_BEGIN(WL_HC_ZGXLIST);
 			const unsigned int market_why =
 				set ? set->m.market_why : 0;
-			const WlGxDirectList *gl =
-				gfx_gx_zgx_list(x, rec->tag, market_why != 0);
+			const WlGxDirectList *gl = NULL;
+			if (by_own) {
+				if (!own && !place) {
+					int ours;
+
+					own = zg_own_find(&own_keys, o, x,
+							  shape, &place, &ours);
+				}
+				if (own && own->gl.tag != rec->tag) {
+					zgx_own_drop(g_zg.own, own);
+					own = NULL;
+				}
+				if (!own) {
+					own = zg_own_make(o, wv, x, prim, place,
+							  &own_keys, rec->tag,
+							  by_own == 2);
+					/* (as a make: State may be settled) */
+					made_k = 1;
+				}
+				if (own)
+					gl = &own->gl;
+			} else {
+				gl = gfx_gx_zgx_list(x, rec->tag,
+						     market_why != 0);
+			}
 			if (__builtin_expect(!gl, 0))
 				ZG_FALL(ZF_LIST, WL_HC_ZGXLIST);
 			HC_END(WL_HC_ZGXLIST);
@@ -1719,9 +1866,21 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 							p->gpu, -1,
 							rec->sampler, &kind,
 							&ref2);
-						if (!dt || dt != p->dt)
+						if (!dt || kind != p->kind) {
+							/*
+							 * (looked up anew at
+							 * its next draw)
+							 */
+							p->dt = NULL;
 							ZG_FALL(ZF_TEXTURE,
 								WL_HC_ZGXBIND);
+						}
+						/*
+						 * (given back and made again
+						 * elsewhere: the copy it has
+						 * now)
+						 */
+						p->dt = dt;
 						wl_d3d8_nui_bind(
 							g_zg.dev, dt, rec->bind,
 							rec->bind_alpha);
@@ -1743,9 +1902,11 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					void *dt = gfx_gx_nui_texture(
 						p->gpu, -1, rec->sampler, &kind,
 						&ref2);
-					if (!dt || kind != p->kind)
+					if (!dt || kind != p->kind) {
+						p->dt = NULL;
 						ZG_FALL(ZF_TEXTURE,
 							WL_HC_ZGXBIND);
+					}
 					p->dt = dt;
 					wl_d3d8_nui_bind(g_zg.dev, dt,
 							 rec->bind,
@@ -1775,7 +1936,12 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			}
 			HC_END(WL_HC_ZGXXF);
 			HC_BEGIN(WL_HC_ZGXLIGHTS);
-			if (lit) {
+			if (by_own) {
+				/* (the next lit draw sends its light whole) */
+				g_zg.held_set = NULL;
+				g_zg.n.own_draws++;
+			}
+			if (glit) {
 				if (g_zg.held_set != set ||
 				    g_zg.held_lcls != cser) {
 					/*
@@ -1879,6 +2045,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			 * (wl_d3d8_zgx_lights) and so not the set's)
 			 */
 			if (__builtin_expect(g_zg.dry_every != 0, 0) &&
+			    !by_own &&
 			    ++g_zg.dry_tick >= (uint32_t)g_zg.dry_every) {
 				g_zg.dry_tick = 0;
 				WlD3d8ZgxMat m2;
@@ -2597,13 +2764,27 @@ static int zg_pick(uint32_t mgr, uint32_t inst, uint32_t model, uint32_t list,
 }
 
 /*
- * the recipes: the slots at once, their values in chunks as made, each chunk
- * under the room rule (host/zgx_mem.h)
+ * FFXI_GX_ZONEGX_RESERVE=1, the default: zonegx takes the memory it needs at
+ * the start, so a later low MEM2 does not turn it off.
+ */
+static int zg_reserve(void)
+{
+	return env_int("FFXI_GX_ZONEGX_RESERVE", 1);
+}
+
+/*
+ * the recipes: the slots at once, their values in chunks: all of them now with
+ * the reserve, else as made, each chunk under the room rule (host/zgx_mem.h)
  */
 static struct GxnCache *zg_recipes_new(void)
 {
-	return gxn_cache_new_lazy(sizeof(struct ZgKey), sizeof(struct ZgRec),
-				  ZGX_RECIPES, ZGX_RECIPE_CHUNK, zgx_room_ok);
+	struct GxnCache *c =
+		gxn_cache_new_lazy(sizeof(struct ZgKey), sizeof(struct ZgRec),
+				   ZGX_RECIPES, ZGX_RECIPE_CHUNK, zgx_room_ok);
+
+	if (zg_reserve() && c && !gxn_cache_fill(c))
+		rt_log("[zonegx] no memory to reserve every recipe\n");
+	return c;
 }
 
 /* MEM1 blocks live for the whole run, even across renderer restarts. */
@@ -2623,9 +2804,49 @@ static void *zg_table(void **block, uint32_t bytes)
 	return calloc(1, bytes);
 }
 
+/*
+ * the town's own light: its block taken once, at the start, so that a later low
+ * MEM2 does not turn it off
+ */
+static void zg_own_setup(void)
+{
+	static struct ZgxOwnStore *store;
+	static void *mem;
+	static uint32_t bytes;
+#if defined(FFXI_WII)
+	const int kb = env_int("FFXI_GX_ZONEGX_OWN_KB", 768);
+#else
+	const int kb = env_int("FFXI_GX_ZONEGX_OWN_KB", 0);
+#endif
+
+	if (kb <= 0)
+		return;
+	if (!store) {
+		bytes = (uint32_t)(kb > 1024 ? 1024 : kb) << 10;
+		if (zgx_room_ok(bytes + (uint32_t)sizeof(*store)))
+			store = calloc(1, sizeof(*store));
+		if (store)
+			mem = memalign(32, bytes);
+		if (!mem) {
+			free(store);
+			store = NULL;
+			rt_log("[zonegx] no memory for the town's own light: its lamps are the processor's\n");
+			return;
+		}
+	}
+	/* (kept across renderer restarts) */
+	zgx_own_init(store, mem, bytes);
+	g_zg.own = store;
+	gfx_gx_own_set(store);
+	g_zg.own_dry = env_int("FFXI_GX_ZONEGX_OWN_DRY", 0);
+	rt_log("[zonegx] a piece GX cannot light keeps its light in its colours: %u KB (FFXI_GX_ZONEGX_OWN_KB=0: lit by the processor at every frame)%s\n",
+	       (unsigned int)(bytes >> 10),
+	       g_zg.own_dry ? ", each checked against the camera's" : "");
+}
+
 static void zg_setup(void)
 {
-	static void *ordered_mem, *clip_mem;
+	static void *ordered_mem, *clip_mem, *plan_mem;
 	const uint32_t bytes = ZGX_ORDERED * sizeof(*g_zg.ordered);
 
 	if (g_zg.ordered != ordered_mem)
@@ -2663,6 +2884,18 @@ static void zg_setup(void)
 		g_zg.on = 0;
 		return;
 	}
+	if (zg_reserve()) {
+		const uint32_t cap = g_zg.plans.cap;
+		void *mem = zg_table(&plan_mem, cap);
+
+		rt_log("[zonegx] reserved %u KB for plans (%s) and every recipe (FFXI_GX_ZONEGX_RESERVE=0: as needed, under the floor's rule)\n",
+		       mem ? cap >> 10 : 0u,
+		       plan_mem ? "MEM1 or kept" : "the heap");
+		/* kept across renderer restarts, from the heap too */
+		plan_mem = mem;
+		zgx_plans_reserve(&g_zg.plans, mem, cap);
+	}
+	zg_own_setup();
 	if (env_int("FFXI_GX_CLIP_CACHE", 0) && zgx_room_ok(sizeof(*g_clip)))
 		g_clip = zg_table(&clip_mem, sizeof(*g_clip));
 	if (env_int("FFXI_GX_CLASS_ORDER", 0) && zgx_room_ok(bytes))
@@ -2817,6 +3050,23 @@ static void zg_frame_log(uint64_t now)
 		rt_log("[zonegx] market lights: a frame %.1f point strips, %.1f bright strips, %.1f refs\n",
 		       g_zg.n.market_point / f, g_zg.n.market_bright / f,
 		       g_zg.n.market_refs / f);
+	uint32_t own_other = 0, own_other_lit = 0;
+
+	if (g_zg.own)
+		gfx_gx_own_counts(&own_other, &own_other_lit);
+	if (g_zg.own)
+		rt_log("[zonegx] own light: a frame %.1f pieces from kept colours, %.1f of the effects' (%.2f lit), %.2f lit (%.0f vertices, %.2f ms), no room %.2f, refused %.2f, %.2f in earlier lights; %u lists, %u of %u KB, %u given up early%s%u\n",
+		       g_zg.n.own_draws / f, own_other / f, own_other_lit / f,
+		       g_zg.n.own_lit / f, g_zg.n.own_verts / f,
+		       g_zg.n.own_ns / 1e6 / f, g_zg.n.own_full / f,
+		       g_zg.n.own_refused / f, g_zg.own->kept_on / f,
+		       g_zg.own->live, g_zg.own->live_units / 2,
+		       g_zg.own->units / 2, g_zg.own->given_up,
+		       g_zg.own_dry ? "; checked, the most a shade differs " :
+				      "; not checked ",
+		       g_zg.n.own_worst);
+	if (g_zg.own)
+		g_zg.own->kept_on = 0;
 	/*
 	 * zonegx's heap (MEM2): the recipes' slots and chunks, the plans, the
 	 * passes' identities (the oracle's tuples only with the dry check);

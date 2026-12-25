@@ -119,6 +119,22 @@ static int can_record(void *owner)
 	       gxz_may_room(&g_cache, e->n * GXZ_STRIDE);
 }
 
+/* g_words made large enough for n vertices */
+static int words_room(uint32_t n)
+{
+	const uint32_t need = n * GXZ_WORDS, cap = need < 4096 ? 4096 : need;
+	uint32_t *w;
+
+	if (need <= g_words_cap)
+		return 1;
+	w = (uint32_t *)realloc(g_words, (size_t)cap * 4);
+	if (!w)
+		return 0;
+	g_words = w;
+	g_words_cap = cap;
+	return 1;
+}
+
 /*
  * the entry's vertices for a recording of list_bytes, the budget charged (not
  * at the frame it was built) and room sought for the list, as nine host words
@@ -132,16 +148,8 @@ static const uint32_t *words(void *owner, uint32_t list_bytes)
 	if (!gxz_take(&g_cache, list_bytes > read ? list_bytes : read,
 		      e->built_frame == g_frame ? 0u : read))
 		return ++g_n.waiting, (const uint32_t *)NULL;
-	if (e->n * GXZ_WORDS > g_words_cap) {
-		uint32_t cap = e->n * GXZ_WORDS < 4096 ? 4096 :
-							 e->n * GXZ_WORDS;
-		uint32_t *w = (uint32_t *)realloc(g_words, (size_t)cap * 4);
-
-		if (!w)
-			return ++g_n.waiting, (const uint32_t *)NULL;
-		g_words = w;
-		g_words_cap = cap;
-	}
+	if (!words_room(e->n))
+		return ++g_n.waiting, (const uint32_t *)NULL;
 	uint64_t t0 = rt_monotonic_ns();
 
 	gxz_words(e, g_words);
@@ -149,6 +157,21 @@ static const uint32_t *words(void *owner, uint32_t list_bytes)
 	g_n.recorded++;
 	g_n.recorded_kb += (e->n * GXZ_STRIDE + 1023) >> 10;
 	g_words_peak = g_words_cap > g_words_peak ? g_words_cap : g_words_peak;
+	return g_words;
+}
+
+/*
+ * the entry's vertices as nine host words each, for the caller to write over.
+ * No list of the cache's own comes of it, so nothing is charged or given up
+ */
+uint32_t *gxzone_words(const void *owner, uint32_t *n)
+{
+	const struct GxzEntry *e = (const struct GxzEntry *)owner;
+
+	if (!words_room(e->n))
+		return NULL;
+	gxz_words(e, g_words);
+	*n = e->n;
 	return g_words;
 }
 

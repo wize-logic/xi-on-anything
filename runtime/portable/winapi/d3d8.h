@@ -454,6 +454,13 @@ void d3d8_host_rs(uint32_t state, uint32_t value); /* SetRenderState */
 void d3d8_host_tss(uint32_t stage, uint32_t type,
 		   uint32_t value); /* SetTextureStageState */
 int d3d8_host_plain_cube(uint32_t iface);
+/*
+ * The draws that follow are an effect's own (1), not of the town's models: how
+ * exactly GX lights them does not show.
+ */
+void d3d8_host_effect(int on);
+/* gfx_feedback_hold */
+void d3d8_host_scene_hold(int on);
 void d3d8_host_texture(uint32_t stage, uint32_t iface); /* SetTexture */
 void d3d8_host_light(
 	uint32_t index,
@@ -571,6 +578,16 @@ int d3d8_native_shadow(struct GfxNative *g);
  * (references as SetTexture and SetStreamSource keep them), and the first
  * difference between two copies named in what ("rs[60]"...; 0: none).
  */
+/*
+ * What a character's shape pass changes of the device, kept and put back by
+ * value: far less than d3d8_state_save, and what did not change stays known.
+ */
+struct D3d8Kept {
+	uint32_t rs[17], tss[3][10], tex[2], stream[3], stride[3], ib, base, vs;
+	uint32_t world[16], view[16], proj[16], tex0[16];
+};
+void d3d8_host_keep(struct D3d8Kept *k);
+void d3d8_host_put(const struct D3d8Kept *k);
 uint32_t d3d8_state_bytes(void);
 void d3d8_state_save(void *out);
 /*
@@ -585,6 +602,13 @@ int d3d8_lightcache_set(int on);
 int d3d8_lightcache_get(void);
 int d3d8_lightcache_dry_get(void);
 void d3d8_lightcache_stats(uint64_t out[3]);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+/*
+ * Live guest copies of Direct3D resources, in KB and objects: vertex buffers,
+ * index buffers, then texture levels and surfaces. Read without a lock.
+ */
+void d3d8_copies(uint32_t kb[3], uint32_t n[3]);
+#endif
 void d3d8_lightcache_reset(void);
 extern void (*d3d8_lightcache_extra)(uint64_t out[3]);
 void d3d8_state_load(const void *in);
@@ -1013,6 +1037,9 @@ struct D3d8CpktFns {
 	void *(*alloc)(size_t bytes);
 	int (*prepare)(uint64_t key, const float wv[16],
 		       const struct GfxDraw *d);
+	/* run, for a mesh's later groups: what they share is not asked */
+	int (*more)(const struct GfxNative *g, void *rec,
+		    const struct D3d8CpktIn *in);
 };
 /*
  * taken's why: none taken for the budget (armed again at the next miss), for
@@ -1038,6 +1065,22 @@ int d3d8_cpkt_get(void);
  * cpktpal; counted as the gate "palette off")
  */
 void d3d8_cpkt_palette(int on);
+/*
+ * FFXI_GX_CHARS_FAST: work a character group does again although nothing it
+ * reads has changed. 1 is gxchars.c's (gxc_pal_fast). 2 leaves the matrix of a
+ * reflection cube GX never samples out of a palette group's tag. 4 holds the
+ * checks of the last hit while its segment is open. 8 draws a mesh's groups
+ * from one check (d3d8_chars_mesh). 16 starts GX again for a hit that finds it
+ * changed by another target's draws, and draws the hit.
+ */
+enum {
+	D3D8_CHARS_POSE = 1,
+	D3D8_CHARS_CUBE = 2,
+	D3D8_CHARS_HOLD = 4,
+	D3D8_CHARS_MESH = 8,
+	D3D8_CHARS_RETAKE = 16
+};
+void d3d8_chars_fast(uint32_t bits);
 enum {
 	/* (struct D3d8CpktFront.gate's "palette off") */
 	/*
@@ -1053,6 +1096,66 @@ enum {
  */
 int d3d8_chars_group(const struct GfxNative *g, uint32_t draws, uint32_t verts,
 		     void **ways);
+
+/*
+ * D3D8_CHARS_MESH: a mesh's groups in one call, as the PS2 links a mesh's fixed
+ * list. host/gxchars.c gives each group with what its records set; the device
+ * holds the rest (the shader, the streams, the lights). What the groups share
+ * is asked once. Each group's packet is still named by all it depends on, so a
+ * texture made again or a record given back is a miss.
+ */
+struct D3d8MeshGroup {
+	/* struct GfxNative's list, pal_seg, nops, idx_all and idx_top */
+	void **list;
+	uint32_t seg, nops, idx, top;
+	void **ways;
+	uint32_t tfactor;
+	uint32_t tex[2]; /* the stages' textures */
+	uint8_t keep; /* stage 1's texture is the one bound */
+	uint8_t textured; /* stage 0 reads its texture */
+	uint8_t shine; /* stage 1 is the reflection's */
+};
+/* stage 1's states for a plain or a reflecting material, as the walk's */
+static inline uint32_t d3d8_mesh_stage(int shine, uint32_t type)
+{
+	switch (type) {
+	case 1:
+		return shine ? 0x12 : 5;
+	case 3:
+	case 6:
+		return shine ? 2 : 3;
+	case 4:
+		return shine ? 7 : 6;
+	case 11:
+		return shine ? 0x30001 : 0;
+	case 24:
+		return shine ? 3 : 0;
+	}
+	return 0;
+}
+/*
+ * Whether a mesh may be drawn so: 0 no, 1 yes, 2 as a dry check: its groups are
+ * only noted, and the walk that must follow is compared with them.
+ */
+int d3d8_chars_mesh_begin(void);
+/*
+ * x: the mesh's arrays. Returns how many groups were drawn, from the first. The
+ * walk draws the rest.
+ */
+uint32_t d3d8_chars_mesh(const struct GfxNative *x,
+			 const struct D3d8MeshGroup *g, uint32_t n);
+/* the dry check's walk is over; what: a difference the caller found, or NULL */
+void d3d8_chars_mesh_end(const char *what);
+/* why a mesh's run stopped (struct D3d8CpktFront.mesh_stop) */
+enum {
+	D3D8_MESH_GATE = 0, /* a gate, the stages or the lights */
+	D3D8_MESH_SET, /* its light set not known yet */
+	D3D8_MESH_TEXTURE,
+	D3D8_MESH_WAY, /* no way of the group's name */
+	D3D8_MESH_SCENE,
+	D3D8_MESH_REFUSED, /* the back end */
+	D3D8_MESH_STOPS
+};
 struct D3d8CpktFront {
 	uint64_t groups, hits, misses, ways_made, ways_bytes, bound, rebound,
 		way_full;
@@ -1093,6 +1196,10 @@ struct D3d8CpktFront {
 	uint64_t ways_live, ways_freed, ways_pool_bytes, front_bytes;
 	char dry_first[200];
 	uint32_t rset_ids;
+	uint64_t held; /* hits that took the last one's checks */
+	/* D3D8_CHARS_MESH: runs asked, drawn whole, their groups, the stops */
+	uint64_t meshes, mesh_whole, mesh_groups, mesh_stop[D3D8_MESH_STOPS];
+	uint64_t mesh_ns, mesh_dry;
 };
 /*
  * the "scene" misses' reasons (struct D3d8CpktFront.scene_why), NULL past the
@@ -1315,6 +1422,33 @@ void d3d8_zgx_self(int on);
  */
 unsigned int d3d8_zgx_make(const struct D3d8ZgxOwe *at, uint32_t prim,
 			   uint32_t count, void *mat, int market);
+/* market: the draw's light is in its colours already (d3d8_zgx_own_light) */
+enum { D3D8_ZGX_OWN = 2 };
+unsigned int d3d8_zgx_own_light(const struct D3d8ZgxOwe *at, const float wv[16],
+				uint32_t which, uint32_t *words, uint32_t n,
+				uint32_t *worst);
+/* a draw's enabled lights: each one's key, place and range (-1: everywhere) */
+enum { D3D8_OWN_LAMPS = 16 };
+struct D3d8OwnLamps {
+	uint64_t base, key[D3D8_OWN_LAMPS];
+	float at[D3D8_OWN_LAMPS][3], range[D3D8_OWN_LAMPS];
+	uint32_t n;
+};
+void d3d8_own_lamps(uint32_t sun_slot, const uint32_t *sun, uint32_t pass,
+		    struct D3d8OwnLamps *o);
+uint64_t d3d8_own_reach(const struct D3d8OwnLamps *o, const float world[16],
+			const float *box, uint32_t *which);
+/*
+ * the light of State's draw in the world's own space, of the lights that reach
+ * its box, and the keys of its world and that light. 0: more lights than the
+ * device has
+ */
+struct D3d8OwnLight {
+	uint64_t place, light;
+	uint32_t n, lights[8][26]; /* D3DLIGHT8s */
+	float world[16];
+};
+int d3d8_own_light(struct D3d8OwnLight *o, const float *box);
 void d3d8_zgx_market_enable(int on);
 int d3d8_zgx_market_locked(uint32_t vb);
 /*

@@ -52,14 +52,12 @@ static inline void gfx_native_le32(uint8_t *o, uint32_t w)
 
 /*
  * vertices lo..hi of the arrays as the guest's (FVF XYZ | NORMAL | TEX1: 32
- * bytes each, little-endian floats) from out, and the n indices less lo as
- * little-endian 16-bit words from idx_out (the fallback's draw: the device
- * converts the guest's bytes as ever)
+ * bytes each, little-endian floats) from out, for the fallback's draws: the
+ * device converts the guest's bytes as ever
  */
 static inline void gfx_native_guest(const uint32_t *pos, const uint32_t *nrm,
 				    const uint32_t *tex, uint32_t lo,
-				    uint32_t hi, const uint32_t *idx,
-				    uint32_t n, uint8_t *out, uint8_t *idx_out)
+				    uint32_t hi, uint8_t *out)
 {
 	for (uint32_t v = lo; v <= hi; ++v) {
 		uint8_t *o = out + 32 * (v - lo);
@@ -71,11 +69,17 @@ static inline void gfx_native_guest(const uint32_t *pos, const uint32_t *nrm,
 		gfx_native_le32(o + 24, tex[2 * v]);
 		gfx_native_le32(o + 28, tex[2 * v + 1]);
 	}
+}
+
+/* a draw's n indices less lo, as little-endian 16-bit words */
+static inline void gfx_native_guest_idx(const uint32_t *idx, uint32_t n,
+					uint32_t lo, uint8_t *out)
+{
 	for (uint32_t i = 0; i < n; ++i) {
 		uint32_t k = idx[i] - lo;
 
-		idx_out[2 * i] = (uint8_t)k;
-		idx_out[2 * i + 1] = (uint8_t)(k >> 8);
+		out[2 * i] = (uint8_t)k;
+		out[2 * i + 1] = (uint8_t)(k >> 8);
 	}
 }
 

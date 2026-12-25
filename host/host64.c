@@ -187,6 +187,13 @@
 #include "kzpose.h"
 #include "mathfast.h"
 #include "uifast.h"
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
+#include "actfast.h"
+#include "fxdraw.h"
+#include "fxfast.h"
+#include "mapfast.h"
+#include "occl.h"
+#endif
 #include "uipkt.h"
 #ifdef FFXI_WII
 #include "wii_wide.h"
@@ -197,6 +204,9 @@
 #include "gxzone.h"
 #include "host_wii.h"
 #include "memsites.h"
+#endif
+#ifdef XI_WII_GAME_TEST
+#include "game_parts.h" /* tests/wii: stands in for the console */
 void codesets_frame(void); /* runtime/portable/codesets.c */
 #endif
 #include "ps2fix.h"
@@ -285,7 +295,15 @@ extern GuestFn rt_wrap_probe_test;
 extern const GuestFn rt_orig_probe_test;
 static void probe_test(Guest *g)
 {
+#ifdef FFXI_WII
+	int hidden = occl_probe(g);
+#endif
+
 	d3d8_probe_test(g, rt_orig_probe_test, (rt_arg(g, 7) & 0xFFu) != 0);
+#ifdef FFXI_WII
+	if (hidden)
+		g->eax = 0;
+#endif
 }
 #endif
 
@@ -1438,7 +1456,7 @@ static void setup_cull_prime(void)
 	       FFXI_BUILD);
 #endif
 }
-#ifdef FFXI_WII
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
 #include "ps2limits.inc"
 #else
 #include "gxshadow.inc"
@@ -1532,14 +1550,14 @@ static void shadow_focus(void)
 	FocusWeather f;
 	memset(&f, 0, sizeof f);
 	float *p = f.p;
-	f.has_p = e && xi_game_rd(e + 4, p, 3 * sizeof *p) && isfinite(p[0]) &&
-		  isfinite(p[1]) && isfinite(p[2]);
+
+	for (int i = 0; e && i < 3; i++)
+		p[i] = rdf32(e + 4 + 4 * i);
+	f.has_p = e && isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]);
 	/* party member 0's Zone: the player's zone */
 	uint32_t m = xi_game_party_member(0);
-	uint16_t zone = 0;
 
-	if (m && xi_game_rd(m + 0x32, &zone, sizeof(zone)))
-		f.zone = zone;
+	f.zone = m ? xi_game_rd16(m + 0x32) : 0;
 	/*
 	 * The weather, from the newer of the zone-in (0x00A, +0x68) and the
 	 * weather change (0x057, +0x08). The addon host keeps these packets.
@@ -2057,7 +2075,7 @@ static void watermark_life(void)
 	watermark_frame();
 }
 
-#if defined(FFXI_WII) && defined(HAVE_CHARS_CAP)
+#if defined(HAVE_CHARS_CAP)
 static void chars_cap_life(void)
 {
 	if (g_cap_mode)
@@ -2118,9 +2136,22 @@ static const struct {
 	{ LIFE_ORDER_FIXES, "gxshadow", gxshadow_frame },
 #ifdef FFXI_WII
 	{ LIFE_ORDER_FIXES, "gxzone", gxzone_frame },
+#endif
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
 	{ LIFE_ORDER_FIXES, "dispobj", dispobj_frame },
+#endif
+#ifdef FFXI_WII
 	{ LIFE_ORDER_FIXES, "fastsqrt", fastsqrt_frame },
 	{ LIFE_ORDER_FIXES, "gxworld", gxworld_frame },
+#endif
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
+	{ LIFE_ORDER_FIXES, "actfast", actfast_frame },
+	{ LIFE_ORDER_FIXES, "fxdraw", fxdraw_frame },
+	{ LIFE_ORDER_FIXES, "fxfast", fxfast_frame },
+	{ LIFE_ORDER_FIXES, "mapfast", mapfast_frame },
+#endif
+#ifdef FFXI_WII
+	{ LIFE_ORDER_FIXES, "occl", occl_frame },
 #endif
 	{ LIFE_ORDER_UI, "modern", modern_life },
 	{ LIFE_ORDER_UI, "cexi", cexi_frame },
@@ -2128,14 +2159,18 @@ static const struct {
 	{ LIFE_ORDER_UI, "addons", addons_life },
 	{ LIFE_ORDER_LATE, "discord", discord_frame },
 	{ LIFE_ORDER_LATE, "watermark", watermark_life },
-#ifdef FFXI_WII
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
 	{ LIFE_ORDER_LATE, "heap log", heap_log_frame },
 	{ LIFE_ORDER_LATE, "visit log", visit_log_poll },
 	{ LIFE_ORDER_LATE, "fault map", faultmap_frame },
 #ifdef HAVE_CHARS_CAP
 	{ LIFE_ORDER_LATE, "chars cap", chars_cap_life },
 #endif
+#endif
+#ifdef FFXI_WII
 	{ LIFE_ORDER_LATE, "memsites", memsites_frame },
+#endif
+#ifdef XI_WII_GAME_TEST
 	{ LIFE_ORDER_LATE, "codesets", codesets_frame },
 #endif
 #ifdef FFXI_MOBILE
@@ -3342,6 +3377,9 @@ int main(int argc, char **argv)
 	gamecore_init();
 	geometry_hooks_init();
 	probe_hooks_init();
+#ifdef FFXI_WII
+	occl_setup();
+#endif
 	d3d8_setup();
 	host_frame_add();
 	d3d8_set_present_hook(present_hook);
@@ -3407,9 +3445,15 @@ int main(int argc, char **argv)
 	fastsqrt_setup();
 	gxworld_setup();
 #endif
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
+	actfast_setup();
+	fxdraw_setup();
+	fxfast_setup();
+	mapfast_setup();
+#endif
 	frame_setup();
 	setup_cull_prime();
-#ifdef FFXI_WII
+#if defined(FFXI_WII) || defined(XI_WII_GAME_TEST)
 	setup_ps2_heap();
 #else
 	gxshadow_setup();

@@ -4,7 +4,8 @@
  * The game draws its interface one quad at a time: each sprite or glyph sets 2
  * to 12 states through the device's COM vtable, draws one strip of four
  * vertices and sets the states back, a guest call into d3d8.c per state. The
- * PS2 appends a sprite to the frame's packet with no state set per sprite.
+ * PS2 appends a sprite to the frame's packet, its texture with it, and makes
+ * no separate calls for state.
  *
  * Each wrap runs its function natively in the game's order: the same guest
  * words, the same device calls and values, made through d3d8_ui_*, the quad

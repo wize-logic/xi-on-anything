@@ -1331,6 +1331,30 @@ struct Sim {
 };
 static struct Sim g_sim;
 static uint32_t g_sim_calls;
+/* (d3d8.c's own keep and put back are checked in the game: FFXI_GX_SHAPES=2) */
+static struct Sim g_sim_kept;
+void d3d8_host_keep(struct D3d8Kept *k)
+{
+	(void)k;
+	g_sim_kept = g_sim;
+}
+/* the glow's pass: from its Begin to the device put back */
+static int g_glow_in;
+static uint32_t g_glow_begins;
+void d3d8_host_put(const struct D3d8Kept *k)
+{
+	(void)k;
+	g_sim = g_sim_kept;
+	g_glow_in = 0;
+}
+#if defined(FFXI_WRAP_SIL_BEGIN)
+static void sil_begin_none(Guest *g)
+{
+	(void)g;
+}
+GuestFn rt_wrap_sil_begin;
+const GuestFn rt_orig_sil_begin = sil_begin_none;
+#endif
 static uint32_t g_primary_binds;
 void d3d8_host_rs(uint32_t i, uint32_t v)
 {
@@ -1578,6 +1602,8 @@ uint32_t guest_thiscall(uint32_t fn, uint32_t self, unsigned int nargs,
 	}
 	if (fn == FFXI_CHARS_B_DOUBLE)
 		return ++g_double_asked, g_double;
+	if (fn == FFXI_CHARS_B_SHINE_BEGIN)
+		return g_glow_begins++, g_glow_in = 1;
 	if (fn == FFXI_CHARS_B_SIL_BEGIN)
 		return sil_begin(self, args);
 	if (fn == FFXI_CHARS_B_SIL_END)
@@ -2076,6 +2102,9 @@ int d3d8_native_group(const struct GfxNative *gr, uint32_t draws,
  * whole path's as before
  */
 static int g_chars_calls, g_chars_bad, g_ways_made;
+static int g_mesh_on;
+static int mesh_walked(const struct GfxNative *gr, uint32_t draws,
+		       uint32_t verts);
 int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		     void **ways)
 {
@@ -2083,6 +2112,8 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 	g_chars_bad += ways == NULL;
 	if (ways && !*ways)
 		*ways = calloc(1, 64), ++g_ways_made;
+	if (g_mesh_on)
+		return mesh_walked(gr, draws, verts);
 	return d3d8_native_group(gr, draws, verts);
 }
 
@@ -3304,9 +3335,9 @@ static uint32_t draw_frames(enum How how, uint32_t *lists_made,
 			gxc_skin(&m, pal, NB, pass, pos[pass], nrm[pass], box);
 			if (how == NEW_FALLBACK) {
 				/*
-				 * gfx_gx.c's fallback: each draw's range of the
-				 * arrays as the guest's vertices, its indices
-				 * rebased
+				 * gfx_gx.c's fallback: the arrays once as the
+				 * guest's vertices, then each draw's range of
+				 * them, its indices rebased
 				 */
 				const uint32_t *P =
 					(const uint32_t *)(const void *)
@@ -3314,33 +3345,32 @@ static uint32_t draw_frames(enum How how, uint32_t *lists_made,
 				const uint32_t *N =
 					(const uint32_t *)(const void *)
 						nrm[pass];
+				/*
+				 * (a new place each: the test's memory watch
+				 * never says written, as the old way's buffers)
+				 */
+				const uint32_t fv =
+					FB + 0x6000u * (uint32_t)(2 * f + pass);
+
+				gfx_native_guest(P, N, m.tex, 0, m.total - 1,
+						 rt_guest_base + fv);
 				for (int d = 0; d < 3; ++d) {
 					uint32_t idx[LIST_INDICES], lo, hi,
 						n = DRAWS[d][1];
-					/*
-					 * (a new place each: the test's memory
-					 * watch never says written, as the old
-					 * way's buffers)
-					 */
-					uint32_t fb =
-						FB +
-						0x2000u * (uint32_t)(6 * f +
-								     3 * pass +
-								     d);
+					const uint32_t fi =
+						fv + 0x5000u +
+						0x400u * (uint32_t)d;
+
 					gfx_native_indices(
 						rt_guest_base + IB +
 							2 * DRAWS[d][0],
 						n, idx, &lo, &hi);
-					gfx_native_guest(
-						P, N, m.tex, lo, hi, idx, n,
-						rt_guest_base + fb,
-						rt_guest_base + fb +
-							32 * (hi - lo + 1));
+					gfx_native_guest_idx(
+						idx, n, lo, rt_guest_base + fi);
 					wl_d3d8_set_fvf(dev, 0x112u);
 					wl_d3d8_draw_indexed_vertices_up(
-						dev, DRAWS[d][2] + 1, n,
-						fb + 32 * (hi - lo + 1), fb,
-						32);
+						dev, DRAWS[d][2] + 1, n, fi,
+						fv + 32 * lo, 32);
 					g_fallback_vertices += hi - lo + 1;
 				}
 				continue;
@@ -4156,6 +4186,24 @@ static void test_pal_stamp(const struct PalFix *f)
 	      "A wrapped pose stamp cannot reuse another bone's matrix");
 }
 
+/*
+ * the same mutation in what gxchars_pose.h reads: the second half's axes
+ * dropped, and (again) its envelopes given the first half's bones
+ */
+static void pal_mut_terms(struct GxcPal *p, int again)
+{
+	if (!p->term)
+		return;
+	for (uint32_t i = p->nterm[0]; i < (uint32_t)p->nterm[0] + p->nterm[1];
+	     ++i) {
+		struct GxcPalTerm *t = &p->term[i];
+
+		t->axis &= GXC_PAL_TERM_RIGID;
+		if (again && !t->axis)
+			t->bone = t->rest;
+	}
+}
+
 static void test_pal(void)
 {
 	pr_state = 0x1234567u;
@@ -4462,12 +4510,18 @@ static void test_pal(void)
 		      "pal mutation: a weight swapped between a and b is caught");
 		memcpy(pal->slot, tab, pal->nslots * sizeof(*tab));
 		uint32_t dropped = 0;
+		const size_t nt = (size_t)pal->nterm[0] + pal->nterm[1];
+		struct GxcPalTerm *terms =
+			(struct GxcPalTerm *)calloc(nt + 1, sizeof(*terms));
 
+		if (pal->term)
+			memcpy(terms, pal->term, nt * sizeof(*terms));
 		for (uint32_t s = 0; s < pal->nslots; ++s)
 			if (pal->slot[s].axa && !pal->slot[s].inv) {
 				pal->slot[s].axa = 0;
 				++dropped;
 			}
+		pal_mut_terms(pal, 0);
 		memset(&d, 0, sizeof(d));
 		gxc_pal_dry(&f->m, &f->g, pal, f->pm, PNB, f->P, f->N, 0.0f,
 			    &d);
@@ -4478,11 +4532,15 @@ static void test_pal(void)
 			pal->slot[s].am = pal->slot[s].a,
 			pal->slot[s].bm = pal->slot[s].b,
 			pal->slot[s].axa = pal->slot[s].axb = 0;
+		pal_mut_terms(pal, 1);
 		memset(&d, 0, sizeof(d));
 		gxc_pal_dry(&f->m, &f->g, pal, f->pm, PNB, f->P, f->N, 0.0f,
 			    &d);
 		check(d.beyond_pos > 0 && d.recipes_wrong > 0,
 		      "pal mutation: the second half's block not re-pointed (the first half's recipes) is caught");
+		if (pal->term)
+			memcpy(pal->term, terms, nt * sizeof(*terms));
+		free(terms);
 		memcpy(pal->slot, tab, pal->nslots * sizeof(*tab));
 		uint32_t cleared = 0;
 
@@ -4503,16 +4561,22 @@ static void test_pal(void)
 		check(d.recipes_wrong > 0,
 		      "pal mutation: a wrong mirror bone in a slot's recipe is caught");
 		memcpy(pal->slot, tab, pal->nslots * sizeof(*tab));
-		float s0[16];
+		float s0[16], t0[12];
 
 		memcpy(s0, rest->inv + 16 * 3, 64);
 		memcpy(rest->inv + 16 * 3, rest->inv + 16 * 4, 64);
+		if (rest->t) {
+			memcpy(t0, rest->t + 12 * 3, 48);
+			memcpy(rest->t + 12 * 3, rest->t + 12 * 4, 48);
+		}
 		memset(&d, 0, sizeof(d));
 		gxc_pal_dry(&f->m, &f->g, pal, f->pm, PNB, f->P, f->N, 0.0f,
 			    &d);
 		check(d.beyond_pos > 0,
 		      "pal mutation: a rest inverse of another bone is caught");
 		memcpy(rest->inv + 16 * 3, s0, 64);
+		if (rest->t)
+			memcpy(rest->t + 12 * 3, t0, 48);
 		uint8_t *l0 = pal->seg[0].list[0];
 		const uint8_t keep = l0[4];
 
@@ -4790,6 +4854,28 @@ static void pk_print(const char *what, const struct PkDiff *d)
 /*
  * the device on gxsoft, FFXI's character state on it (the old picture test's)
  */
+/* the device's second light a point light: 1 beside the mesh, 2 inside it */
+static int g_dev_point;
+static void dev_lamp(WlD3d8Light *l)
+{
+	memset(l, 0, sizeof(*l));
+	l->type = 1u;
+	l->diffuse[0] = 0.9f, l->diffuse[1] = 0.5f, l->diffuse[2] = 0.2f;
+	l->position[0] = -2.5f, l->position[1] = 1.5f, l->position[2] = 2.5f;
+	if (g_dev_point == 2)
+		l->position[0] = -1.2f, l->position[1] = 0.1f,
+		l->position[2] = 5.0f;
+	l->range = 30.0f;
+	l->attenuation1 = 0.4f;
+}
+/* MEM2's room in KB (host/gxroom.h), 0 plenty */
+static uint32_t g_large_room;
+static uint32_t large_room_kb(void)
+{
+	return g_large_room ? g_large_room : 0xFFFFFFFFu;
+}
+uint32_t (*gxroom_probe)(void) = large_room_kb;
+
 static WlD3d8Device *pk_dev_open(void)
 {
 	static const float ident[16] = { 1, 0, 0, 0, 0, 1, 0, 0,
@@ -4829,6 +4915,13 @@ static WlD3d8Device *pk_dev_open(void)
 	wl_d3d8_set_vbcache(dev, 256u);
 	wl_d3d8_set_viewport(dev, &vp);
 	character_state(dev);
+	if (g_dev_point) {
+		WlD3d8Light l;
+
+		dev_lamp(&l);
+		wl_d3d8_set_light(dev, 1, &l);
+		wl_d3d8_light_enable(dev, 1, 1);
+	}
 	wl_d3d8_set_transform(dev, 0, ident);
 	wl_d3d8_set_transform(dev, 1, proj);
 	wl_d3d8_set_fvf(dev, 0x112u);
@@ -4845,8 +4938,10 @@ static void pk_dev_close(WlD3d8Device *dev)
  * texture, 2 unlit with the factor alone (no coordinate read: the
  * silhouette's), 3 lit with no coordinate read
  */
+static void pk_dev_glow(WlD3d8Device *dev, int on);
 static void pk_dev_shape(WlD3d8Device *dev, int shape)
 {
+	pk_dev_glow(dev, 0);
 	wl_d3d8_set_render_state(dev, WL_D3D8_RS_LIGHTING,
 				 shape == 0 || shape == 3);
 	if (shape == 3) {
@@ -4891,6 +4986,33 @@ static void pk_dev_shape(WlD3d8Device *dev, int shape)
 						5u);
 		wl_d3d8_set_render_state(dev, WL_D3D8_RS_ALPHATESTENABLE, 1);
 	}
+}
+
+/*
+ * f_10025a50's state: the texture's place from the normal, the camera's way,
+ * added to what is there
+ */
+static uint32_t g_glow_z = 0x203u; /* (LESSEQUAL) */
+static void pk_dev_glow(WlD3d8Device *dev, int on)
+{
+	static const float xf[16] = { 0.4f, 0.1f, 0.0f, 0.0f,	-0.1f, 0.45f,
+				      0.0f, 0.0f, 0.2f, -0.15f, 0.5f,  0.0f,
+				      0.8f, 0.3f, 0.5f, 1.0f };
+
+	wl_d3d8_set_texture_stage_state(dev, 0, WL_D3D8_TSS_TEXCOORDINDEX,
+					on ? 0x10000u : 0);
+	wl_d3d8_set_texture_stage_state(
+		dev, 0, WL_D3D8_TSS_TEXTURETRANSFORMFLAGS, on ? 2u : 0);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_ALPHABLENDENABLE, on);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_ZWRITEENABLE, !on);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_ZFUNC, on ? g_glow_z : 0x203u);
+	if (!on)
+		return;
+	wl_d3d8_set_transform(dev, 2, xf);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_LIGHTING, 0);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_SRCBLEND, 1u);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_DESTBLEND, 1u);
+	wl_d3d8_set_render_state(dev, WL_D3D8_RS_ALPHATESTENABLE, 0);
 }
 
 /*
@@ -4956,6 +5078,7 @@ static struct {
 	/* (the CPU path's arrays: pass, pos/nrm) */
 	float sk[2][2][TOTAL * 3] __attribute__((aligned(32)));
 	float box[2][6];
+	struct GxcBoneBoxes *bb; /* the point light's box from these */
 	uint32_t blocks_asked, skins;
 	/*
 	 * (a mutation of the test's own callback: every shape's list the lit
@@ -4974,6 +5097,9 @@ static const void *pkt_list(void *owner, uint32_t seg, uint32_t shape,
 
 	if (g_pk_t.list_wrong)
 		shape = 0;
+	/* a vertex of a matrix index and a position's alone hangs GX */
+	check(shape != GXC_PAL_SHAPE_POS,
+	      "palskin: a list of positions alone is never asked for");
 	if (seg >= p->nsegs || shape >= GXC_PAL_SHAPES ||
 	    (!p->seg[seg].list[shape] &&
 	     !gxc_pal_add_shape(p, &g_pk_t.m, &g_pk_t.g, (int)shape)))
@@ -5095,7 +5221,9 @@ enum PkHow {
 	 * the palette's, what it leaves drawn from the skin it asks for (as
 	 * native_group_body does)
 	 */
-	PK_ANY
+	PK_ANY,
+	/* the palette's under a point light, the group's posed box given */
+	PK_POINT
 };
 
 /*
@@ -5104,6 +5232,23 @@ enum PkHow {
  * same world: its picture shows a matrix left behind by the palette's lists
  */
 static float g_pk_bones2[NB * 16];
+/* a lamp inside the mesh's box: the device's light made one for the mesh */
+static WlD3d8Device *g_pkt_dev;
+static uint32_t g_pkt_relit;
+static float g_pkt_wv[16];
+static void dev_lamp(WlD3d8Light *l);
+static int pkt_relight(void *ctx, const float box[6])
+{
+	WlD3d8Light l;
+
+	(void)ctx;
+	dev_lamp(&l);
+	palskin_lamp(&l, g_pkt_wv, box);
+	wl_d3d8_set_light(g_pkt_dev, 1, &l);
+	++g_pkt_relit;
+	return 1;
+}
+static const struct PalskinRelight g_pkt_rl = { pkt_relight, NULL };
 static int pkt_frames(enum PkHow how, int shape, uint8_t *out, uint32_t *calls)
 {
 	WlD3d8Device *dev = pk_dev_open();
@@ -5127,6 +5272,8 @@ static int pkt_frames(enum PkHow how, int shape, uint8_t *out, uint32_t *calls)
 		const float world[16] = { ca, 0, -sa, 0, 0,	1,    0,    0,
 					  sa, 0, ca,  0, -1.2f, 0.1f, 5.0f, 1 };
 		wl_d3d8_set_transform(dev, 6, world);
+		memcpy(g_pkt_wv, world, sizeof(world));
+		g_pkt_dev = dev;
 		wl_d3d8_clear(dev, 0, NULL, 0xF1u, 0xFF000000u, 1.0f, 0);
 		for (int seg = 0; seg < 2 && ok; ++seg) {
 			struct GfxNative x[2];
@@ -5147,12 +5294,22 @@ static int pkt_frames(enum PkHow how, int shape, uint8_t *out, uint32_t *calls)
 			x[0].nrm = x[1].nrm = g_pk_t.gp.nrm,
 			x[0].pal = x[1].pal = &g_pk_t.gp,
 			x[0].pal_seg = (uint32_t)seg;
+			if (how == PK_POINT) {
+				if (g_pk_t.bb)
+					gxc_bone_box(g_pk_t.bb, bones, NB, 0,
+						     g_pk_t.box[0]);
+				else
+					gxc_skin_box(&g_pk_t.m, bones, NB, 0,
+						     g_pk_t.box[0]);
+				x[0].box = g_pk_t.box[0];
+			}
 			struct GfxNative sk[2];
 			int skinned = 0;
-			const unsigned int left =
-				palskin_group(dev, &x[0], how == PK_FALLBACK, 1,
-					      sk, &skinned, NULL);
-			if (how == PK_PALETTE)
+			const int point = how == PK_FALLBACK || how == PK_POINT;
+			const unsigned int left = palskin_group(
+				dev, &x[0], point, 1, sk, &skinned, NULL,
+				how == PK_POINT ? &g_pkt_rl : NULL);
+			if (how == PK_PALETTE || how == PK_POINT)
 				ok &= left == 0;
 			else if (how == PK_ANY)
 				ok &= !left || (skinned && !sk[0].pal &&
@@ -5198,6 +5355,99 @@ static int pkt_frames(enum PkHow how, int shape, uint8_t *out, uint32_t *calls)
 		      "palskin: all six refused begins reach the palette counter");
 	pk_dev_close(dev);
 	return ok;
+}
+
+static void test_palskin_point(void)
+{
+	static uint8_t dark[WW * H * 4], ref[WW * H * 4], pic[WW * H * 4];
+	uint32_t calls = 0;
+	float bones[NB * 16], arr[6 * TOTAL], want[6], got[6];
+
+	gxc_palette(PAL, NB, bones);
+	struct GxcBoneBoxes *bb = gxc_bone_boxes(&g_pk_t.m, 1);
+
+	for (int pass = 0; pass < 2; ++pass) {
+		float off = 0.0f;
+
+		gxc_skin_scalar(&g_pk_t.m, bones, NB, pass, arr,
+				arr + 3 * TOTAL, want);
+		gxc_skin_box(&g_pk_t.m, bones, NB, pass, got);
+		check(bb != NULL, "bone boxes: made");
+		if (bb) {
+			float hold[6], room = 0.0f;
+			int in = 1;
+
+			gxc_bone_box(bb, bones, NB, pass, hold);
+			for (int c = 0; c < 3; ++c) {
+				in &= hold[c] <= want[c] &&
+				      hold[3 + c] >= want[3 + c];
+				room = fmaxf(room, want[c] - hold[c]);
+				room = fmaxf(room, hold[3 + c] - want[3 + c]);
+			}
+			printf("bone boxes: pass %d, at most %.3f past the skin's box\n",
+			       pass, (double)room);
+			check(in, "bone boxes: they hold every posed vertex");
+		}
+		for (int c = 0; c < 6; ++c)
+			off = fmaxf(off, fabsf(want[c] - got[c]));
+		check(off < 1e-5f, "large meshes: the box is the skin's");
+	}
+	check(pkt_frames(PK_TODAY, 0, dark, &calls),
+	      "palskin point light: today's frames without it");
+	g_dev_point = 1;
+	check(pkt_frames(PK_TODAY, 0, ref, &calls),
+	      "palskin point light: today's frames");
+	check(pk_compare(dark, ref).diff > 1000,
+	      "palskin point light: it lights the mesh");
+	/* the posed mesh's own box, then its bones' */
+	g_pkt_relit = 0;
+	for (int k = 0; k < 2; ++k) {
+		g_pk_t.bb = k ? bb : NULL;
+		check(pkt_frames(PK_POINT, 0, pic, &calls) && calls == 12,
+		      "palskin point light: every group by the palette");
+		const struct PkDiff d = pk_compare(ref, pic);
+
+		pk_print("point light", &d);
+		check(d.lit_a > 3000 && pk_within(&d),
+		      "palskin point light: the picture today's within the bound");
+	}
+	check(g_pkt_relit == 0,
+	      "palskin point light: a lamp beside the mesh stays a point light");
+	/* the lamp inside the box: the device refuses it, one light does it */
+	g_dev_point = 2;
+	check(pkt_frames(PK_POINT, 0, pic, &calls) && calls == 12 &&
+		      g_pkt_relit > 0,
+	      "palskin lamp inside: every group by the palette, the lamp one light");
+	{
+		const struct PkDiff in = pk_compare(dark, pic);
+
+		pk_print("lamp inside, against no lamp", &in);
+		check(in.lit_a > 3000 && in.diff > 1000,
+		      "palskin lamp inside: the mesh is drawn and lit by it");
+	}
+	{
+		WlD3d8Light l;
+		const float id[16] = { 1, 0, 0, 0, 0, 1, 0, 0,
+				       0, 0, 1, 0, 0, 0, 0, 1 };
+		const float unit[6] = { -1, -1, -1, 1, 1, 1 };
+
+		dev_lamp(&l);
+		l.position[0] = 0, l.position[1] = 5, l.position[2] = 0;
+		l.attenuation1 = 1.0f;
+		l.range = 10.0f;
+		palskin_lamp(&l, id, unit);
+		check(l.type == 3u && fabsf(l.direction[1] + 1.0f) < 1e-5f &&
+			      fabsf(l.diffuse[0] - 0.18f) < 1e-5f,
+		      "palskin lamp: from its side, at its strength at the middle");
+		dev_lamp(&l);
+		l.position[0] = 0, l.position[1] = 50, l.position[2] = 0;
+		palskin_lamp(&l, id, unit);
+		check(l.diffuse[0] == 0.0f,
+		      "palskin lamp: none past its range");
+	}
+	g_pk_t.bb = NULL;
+	free(bb);
+	g_dev_point = 0;
 }
 
 static void test_palskin_draw(void)
@@ -5337,6 +5587,7 @@ static void test_palskin_draw(void)
 		       MUT[k].what, ok ? "drawn" : "refused", d.diff, d.big);
 		check(ok && !pk_within(&d), what);
 	}
+	test_palskin_point();
 	gxc_pal_free(g_pk_t.pal);
 	g_pk_t.pal = NULL;
 	gxc_pal_rest_free(g_pk_t.rest);
@@ -5353,10 +5604,59 @@ static void test_palskin_draw(void)
 static int g_pk_point;
 static uint32_t g_pk_batches;
 static uint32_t g_pk_groups, g_pk_pal_groups, g_pk_sil_groups;
+/* the glow's draws with the vertices skinned and placed by the processor */
+static int g_glow_old;
+static uint32_t g_glow_groups, g_glow_left;
+static void pk_glow_old(const struct GfxNative *gr)
+{
+	static float pal[NB * 16];
+	static uint32_t at;
+	float pos[3 * TOTAL], nrm[3 * TOTAL], box[6];
+
+	gxc_palette(PAL, NB, pal);
+	for (int h = 0; h < 2; ++h) {
+		/* (a new place each: the watch never says written) */
+		const uint32_t fv = FB + 0x4000u * (at++ % 16);
+
+		gxc_skin((const struct GxcMesh *)gr->owner, pal, NB, h, pos,
+			 nrm, box);
+		gfx_native_guest((const uint32_t *)(const void *)pos,
+				 (const uint32_t *)(const void *)nrm, gr->tex,
+				 0, TOTAL - 1, rt_guest_base + fv);
+		for (uint32_t i = 0; i < gr->nops; ++i) {
+			const struct GfxNativeOp *o = &gr->ops[i];
+			const uint32_t fi = fv + 0x2800u + 0x200u * i;
+
+			gfx_native_guest_idx(gr->idx + o->first, o->count, 0,
+					     rt_guest_base + fi);
+			wl_d3d8_set_fvf(g_pk_dev, 0x112u);
+			wl_d3d8_draw_indexed_vertices_up(g_pk_dev, o->prim + 1,
+							 o->count, fi, fv, 32);
+		}
+	}
+}
+
+static int pk_glow_group(const struct GfxNative *gr)
+{
+	struct GfxNative sk[2];
+	int skinned = 0;
+
+	g_glow_groups++;
+	pk_dev_shape(g_pk_dev, 1);
+	pk_dev_glow(g_pk_dev, 1);
+	if (g_glow_old)
+		pk_glow_old(gr);
+	else if (palskin_group(g_pk_dev, gr, 0, 1, sk, &skinned, NULL, NULL))
+		g_glow_left++;
+	return 1;
+}
+
 static int pk_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts)
 {
 	(void)draws;
 	(void)verts;
+	if (g_glow_in)
+		return pk_glow_group(gr);
 	++g_pk_groups;
 	if (g_sil_in) {
 		/* the silhouette's draws: unlit, the factor alone */
@@ -5370,7 +5670,7 @@ static int pk_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts)
 		struct GfxNative sk[2];
 		int skinned = 0;
 		const unsigned int left = palskin_group(
-			g_pk_dev, gr, g_pk_point, 1, sk, &skinned, NULL);
+			g_pk_dev, gr, g_pk_point, 1, sk, &skinned, NULL, NULL);
 		if (!left)
 			return ++g_pk_pal_groups, 1;
 		if (!skinned)
@@ -5432,6 +5732,7 @@ static int pk_one(Guest *g, void (*pre)(void), uint32_t pal)
  * out; two: a second actor of other bones (PAL_OTHER, its bones moved 0.75
  * along x) after it in each
  */
+static int g_pk_shapes;
 static int pk_glue_frames2(int frames, uint8_t *out, void (*pre)(void), int two)
 {
 	Guest g;
@@ -5449,6 +5750,12 @@ static int pk_glue_frames2(int frames, uint8_t *out, void (*pre)(void), int two)
 		g_gpu_retired = g_gpu_frame;
 		next_frame();
 		ok &= pk_one(&g, pre, PAL);
+		if (g_pk_shapes) {
+			const struct Sim was = g_sim;
+
+			gxchars_shapes_draw();
+			ok &= !memcmp(&was, &g_sim, sizeof(was));
+		}
 		if (two) {
 			for (int b = 0; b < NB; ++b)
 				for (int c = 0; c < 16; ++c)
@@ -5552,6 +5859,108 @@ static void pk_sil_all(void)
 	wr8(RES + 0x33, 0);
 }
 
+static void pk_glow_pre(void)
+{
+	pk_pre();
+	wr8(FFXI_SCENE_SHINE, 1);
+	wr32(FFXI_CHARS_B_SHINE_TEX, 0x6000);
+}
+
+/* the glow of spells: GX's coordinates against the processor's */
+static void test_palskin_glow(const uint8_t *plain)
+{
+	static uint8_t old[WW * H * 4], pic[WW * H * 4];
+
+	/*
+	 * (the depths not compared: the processor's vertices are not the
+	 * palette's to the last bit)
+	 */
+	g_glow_z = 0x207u;
+	gxchars_setup(1);
+	g_glow_old = 1;
+	g_glow_begins = g_glow_groups = g_glow_left = 0;
+	check(pk_glue_frames(3, old, pk_glow_pre) && g_glow_groups == 3 &&
+		      g_glow_begins == 3,
+	      "the glow: one pass a frame after the body");
+	g_glow_old = 0;
+	gxchars_setup(1);
+	check(pk_glue_frames(3, pic, pk_glow_pre) && !g_glow_left,
+	      "the glow: GX makes its coordinates");
+	struct PkDiff d = pk_compare(plain, old);
+
+	check(d.diff * 4 > d.lit_a, "the glow is seen");
+	d = pk_compare(old, pic);
+	printf("the glow by GX: %u of %u pixels differ, %u by more than a step\n",
+	       d.diff, d.lit_a, d.big);
+	check(d.lit_a > 1000 && d.big * 50 < d.lit_a,
+	      "the glow: the picture the processor's");
+	memcpy(old, pic, sizeof(old));
+	g_glow_z = 0x203u;
+	gxchars_setup(1);
+	check(pk_glue_frames(3, pic, pk_glow_pre), "the glow behind depths");
+	d = pk_compare(plain, pic);
+	printf("the glow at the body's own depths: %u of %u pixels lit up\n",
+	       d.diff, d.lit_a);
+	check(d.diff * 10 > d.lit_a * 9, "the glow covers the body");
+}
+
+/*
+ * A large mesh (every mesh here, FFXI_GX_PALSKIN_BIG=1): the palette keeps it
+ * with a point light and with MEM2 under the floor, its box is the skin's, and
+ * a still one's is made once.
+ */
+static void test_palskin_large(const uint8_t *ref)
+{
+	static uint8_t pic[WW * H * 4];
+
+	/* small meshes near a lamp, and with memory under the other floor */
+	for (uint32_t kb = 0; kb < 1000; kb += 500) {
+		gxchars_setup(1);
+		g_pk_groups = g_pk_pal_groups = 0;
+		g_large_room = kb;
+		check(pk_glue_frames(4, pic, pk_point_pre) && g_pk_groups &&
+			      g_pk_pal_groups == g_pk_groups,
+		      kb ? "small meshes: with 500 KB left every group by the palette" :
+			   "small meshes: near a lamp every group by the palette");
+		g_large_room = 0;
+		const struct PkDiff d = pk_compare(ref, pic);
+
+		check(d.lit_a > 1000 && pk_within(&d),
+		      "small meshes: the picture the CPU's within the bound");
+	}
+	for (int low = 0; low < 2; ++low) {
+		setenv("FFXI_GX_PALSKIN_BIG", "1", 1);
+		gxchars_setup(1);
+		g_pk_groups = g_pk_pal_groups = 0;
+		g_log[0] = 0;
+		g_large_room = low ? 100 : 0;
+		check(pk_glue_frames(60, pic, pk_point_pre),
+		      "large meshes: a point light's frames walked");
+		g_large_room = 0;
+		check(g_pk_groups > 0 && g_pk_pal_groups == g_pk_groups,
+		      low ? "large meshes: with little memory every group by the palette" :
+			    "large meshes: with a point light every group by the palette");
+		const struct PkDiff d = pk_compare(ref, pic);
+
+		check(d.lit_a > 1000 && pk_within(&d),
+		      "large meshes: the picture the CPU's within the bound");
+		check(pk_log_num("boxes made ") <= 1,
+		      "large meshes: a still mesh's box made once");
+	}
+	unsetenv("FFXI_GX_PALSKIN_BIG");
+	/* a small mesh with little memory stays the CPU's */
+	gxchars_setup(1);
+	g_pk_groups = g_pk_pal_groups = 0;
+	g_large_room = 100;
+	check(pk_glue_frames(4, pic, NULL) && !g_pk_pal_groups,
+	      "large meshes: a small one under the floor is the CPU's");
+	g_large_room = 0;
+	gxchars_setup(1);
+	/* the mesh's data built again, for the tests after */
+	check(pk_glue_frames(2, pic, NULL) && g_pk_pal_groups,
+	      "large meshes: a small one with room is the palette's");
+}
+
 static void test_palskin_glue(void)
 {
 	static uint8_t ref[WW * H * 4], pic[WW * H * 4];
@@ -5607,6 +6016,8 @@ static void test_palskin_glue(void)
 		      pk_log_f("halves left: lever ") == 0 &&
 		      pk_log_f("groups by the palette ") > 5.5,
 	      "palskin glue: the mesh's data built once, six groups a frame by the palette, nothing left");
+	test_palskin_large(ref);
+	test_palskin_glow(ref);
 	/*
 	 * the meshes left, each the CPU path (the CPU path's picture byte for
 	 * byte) and counted
@@ -5622,6 +6033,11 @@ static void test_palskin_glue(void)
 		{ pk_order_pre, "order ", "the order shown (blending)" },
 		{ pk_skel_pre, "skeleton ", "another skeleton's rest records" }
 	};
+	/* (the bones' boxes off, for the point light's) */
+	setenv("FFXI_GX_PALSKIN_BOX", "0", 1);
+	gxchars_setup(1);
+	check(pk_glue_frames(2, pic, NULL) && g_pk_pal_groups,
+	      "palskin glue: the palette's with the boxes off");
 	for (unsigned int k = 0; k < ARRAY_SIZE(LEFT); ++k) {
 		g_pk_groups = g_pk_pal_groups = 0;
 		g_log[0] = 0;
@@ -5642,6 +6058,7 @@ static void test_palskin_glue(void)
 		 */
 		check(ok && n > 0 && g_pk_pal_groups == 0 && d.diff == 0, what);
 	}
+	unsetenv("FFXI_GX_PALSKIN_BOX");
 	g_pk_groups = g_pk_pal_groups = 0;
 	check(pk_glue_frames(3, pic, pk_cube_pre) && !g_pk_pal_groups,
 	      "reflection uses CPU skinning by default");
@@ -5763,24 +6180,24 @@ static void test_palskin_glue(void)
 	}
 	unsetenv("FFXI_GX_PALSKIN_DRY");
 	/*
-	 * the silhouette: its groups unlit, their lists the position-only shape
-	 * made at its first ask
+	 * the silhouette: its groups unlit, their lists the shape with a
+	 * coordinate, made at its first ask
 	 */
 	setenv("FFXI_GX_CHARS_SIL", "1", 1);
 	gxchars_setup(1);
 	check(pk_glue_frames(3, ref, pk_sil_pre), "shadow reference");
 	setenv("FFXI_GX_SIL_BATCH", "1", 1);
 	gxchars_setup(1);
-	g_pk_groups = g_pk_pal_groups = g_pk_sil_groups = 0;
+	g_pk_groups = g_pk_pal_groups = g_pk_sil_groups = g_pk_batches = 0;
 	g_log[0] = 0;
 	check(pk_glue_frames(60, pic, pk_sil_pre),
 	      "palskin glue: the silhouette's frames walked");
 	check(g_pk_sil_groups > 0 && g_pk_pal_groups == g_pk_groups &&
 		      pk_log_num("unlit shapes ") == 1,
 	      "palskin glue: the silhouette's groups drawn by the palette too, its lists made once at their first ask");
-	check(g_pk_batches == 59 && g_pk_sil_groups == 65 &&
+	check(g_pk_batches == 60 && g_pk_sil_groups == 60 &&
 		      !memcmp(pic, ref, g_bw * H * 4),
-	      "six shadow groups share one draw after the first frame");
+	      "six shadow groups share one draw from the first frame");
 	g_pk_batches = 0;
 	check(pk_glue_frames(2, pic, pk_sil_all) && !g_pk_batches,
 	      "changing visible groups leaves the shadow on separate lists");
@@ -5792,16 +6209,64 @@ static void test_palskin_glue(void)
 	setenv("FFXI_GX_SIL_BATCH", "1", 1);
 	gxchars_setup(1);
 	g_pk_batches = 0;
-	check(pk_glue_frames(1, pic, pk_sil_all) && !g_pk_batches,
-	      "the first frame builds separate shadow lists");
-	gxc_alloc32_fail_above = 1;
-	check(pk_glue_frames(1, pic, pk_sil_all) && !g_pk_batches &&
+	check(pk_glue_frames(1, pic, pk_sil_all) && g_pk_batches == 1 &&
 		      !memcmp(pic, ref, g_bw * H * 4),
-	      "an allocation failure keeps every shadow group visible");
-	gxc_alloc32_fail_above = 0;
+	      "the first frame joins the shadow's lists");
+	/* memory for each group's list but not for the joined one */
+	{
+		int apart = 0;
+
+		for (uint32_t most = 64; most < 8192 && !apart; most += 32) {
+			gxchars_setup(1);
+			(void)pk_glue_frames(1, pic, NULL);
+			g_pk_batches = g_pk_sil_groups = 0;
+			gxc_alloc32_fail_above = most;
+			apart = pk_glue_frames(1, pic, pk_sil_all) &&
+				!g_pk_batches && g_pk_sil_groups > 1 &&
+				!memcmp(pic, ref, g_bw * H * 4);
+			gxc_alloc32_fail_above = 0;
+		}
+		check(apart,
+		      "an allocation failure keeps every shadow group visible");
+	}
+	g_pk_batches = 0;
 	check(pk_glue_frames(1, pic, pk_sil_all) && g_pk_batches == 1 &&
 		      !memcmp(pic, ref, g_bw * H * 4),
 	      "shadow groups join when memory is available again");
+#if defined(FFXI_WRAP_SIL_BEGIN)
+	{
+		uint32_t n[4];
+
+		gxchars_shapes_stats(n);
+		gxchars_shapes_arm(1);
+		g_pk_shapes = 1;
+		gxchars_setup(1);
+		check(pk_glue_frames(5, pic, pk_sil_all),
+		      "the shape in a pass of its own walked");
+		d = pk_compare(ref, pic);
+		printf("the shape in a pass of its own: %u of %u pixels differ, %u by more than a step\n",
+		       d.diff, d.lit_a, d.big);
+		/* (its joints are the body's moved: rounded once more) */
+		check(d.lit_a > 1000 && d.diff * 200 < d.lit_a,
+		      "the shape in a pass of its own is the same shape");
+		gxchars_shapes_stats(n);
+		check(n[0] == 5 && n[1] == 5 && !n[2],
+		      "one pass a frame for the shape");
+		check(g_sil_begin_n == 1 && g_sil_end_n == 1 &&
+			      g_sil_clears == 1 && rd8(MODEL + 0x4c),
+		      "the shape's pass clears its target and is seen by the ground's");
+		/* no ground drawn: given up, the target cleared again */
+		g_pk_shapes = 0;
+		check(pk_glue_frames(2, pic, pk_sil_all),
+		      "a shape no ground asks for walked");
+		next_frame();
+		gxchars_shapes_stats(n);
+		check(!n[0] && n[2] == 2 && !rd8(MODEL + 0x4c),
+		      "a shape no ground asks for is given up");
+		gxchars_shapes_arm(0);
+		gxchars_setup(1);
+	}
+#endif
 	unsetenv("FFXI_GX_SIL_BATCH");
 	unsetenv("FFXI_GX_CHARS_SIL");
 	/*
@@ -5882,9 +6347,74 @@ static void test_palskin_glue(void)
 	g_envcfg = 1;
 }
 
+/*
+ * FFXI_GX_CHARS_FAST bit 1: a block made from the bones once an actor against
+ * the block made slot by slot, far from the world's origin, with the bones kept
+ * between calls and without
+ */
+static void test_pal_pose(void)
+{
+	static float a[24 * 4096], b[24 * 4096], c[24 * 4096];
+	struct PalFix *f = &g_pf;
+	double most_pos = 0, most_nrm = 0;
+	int same = 1, taken = 1;
+
+	pr_state = 0x5151u;
+	for (int k = 0; k < 24; ++k) {
+		struct GxcPal *p = NULL;
+
+		pal_make(f, k & 1);
+		struct GxcPalRest *rest = gxc_pal_rest_make(f->rest, PNB);
+
+		if (gxc_pal_build(&f->m, &f->g, rest, k % 3 != 0, 1e-4f, 0, 0,
+				  &p) != GXC_PAL_OK ||
+		    !p->term) {
+			taken = 0;
+			gxc_pal_free(p);
+			gxc_pal_rest_free(rest);
+			continue;
+		}
+		for (int h = 0; h < 2; ++h) {
+			const size_t n = 24 * (size_t)p->nslots;
+
+			gxc_pal_fast = 0;
+			gxc_pal_compose(p, f->pm, PNB, f->P, f->N, h, a);
+			gxc_pal_fast = 1;
+			gxc_pal_compose(p, f->pm, PNB, f->P, f->N, h, b);
+			for (size_t i = 0; i < n; ++i) {
+				const double d = fabs((double)a[i] - b[i]);
+
+				if (i % 24 < 12)
+					most_pos = d > most_pos ? d : most_pos;
+				else
+					most_nrm = d > most_nrm ? d : most_nrm;
+			}
+			for (int again = 0; again < 2; ++again) {
+				gxc_pal_compose_ctx(p, f->pm, PNB, f->P, f->N,
+						    h, c, 77u + (uint32_t)k,
+						    NULL);
+				same &= !memcmp(b, c, n * sizeof(*b));
+			}
+		}
+		gxc_pal_free(p);
+		gxc_pal_rest_free(rest);
+	}
+	printf("pal pose: at most %.3g from the other way's matrices, %.3g for a normal's\n",
+	       most_pos, most_nrm);
+	check(taken, "pal pose: every mesh has its terms");
+	check(most_pos < 2e-4 && most_nrm < 2e-6,
+	      "pal pose: the matrices are the other way's but for rounding");
+	check(same,
+	      "pal pose: bones kept from the last call change nothing, bit for bit");
+	check(gxc_pose_selftest(), "pal pose: the kernels match their models");
+}
+
+#include "wii_gxchars_mesh.h"
+
 static void test_palskin(void)
 {
 	pk_rest_mesh();
+	test_mesh_run(1);
 	test_palskin_draw();
 	test_palskin_glue();
 	memcpy(g_swgt, g_swgt_saved, sizeof(g_swgt));
@@ -5901,6 +6431,8 @@ int main(void)
 	make_bones();
 	make_mesh();
 	write_guest();
+	if (getenv("GXCHARS_BENCH"))
+		return mesh_bench(getenv("GXCHARS_BENCH"));
 	test_build_and_skin();
 	write_guest();
 	test_cache();
@@ -5908,6 +6440,7 @@ int main(void)
 	test_glue();
 	test_stage_b();
 	test_stage_b_sil();
+	test_mesh_run(0);
 	test_picture();
 	test_g1count();
 	test_g1count2();
@@ -5915,6 +6448,14 @@ int main(void)
 	test_pal();
 	test_pal_wdeg();
 	test_palskin();
+	setenv("FFXI_GX_CHARS_FAST", "7", 1);
+	gxc_pal_fast = 1;
+	test_pal_pose();
+	test_pal();
+	test_pal_wdeg();
+	test_palskin();
+	unsetenv("FFXI_GX_CHARS_FAST");
+	gxc_pal_fast = 0;
 	printf("gxchars-test: %d checks, %d failed\n", g_checks, g_fails);
 	if (g_fails)
 		return 1;

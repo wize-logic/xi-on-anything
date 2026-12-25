@@ -225,6 +225,7 @@ struct GxcProg {
 	 * its compile's number, never 0: what was built from it knows it again
 	 */
 	uint32_t serial;
+	void *plan; /* gxchars_mesh.h struct GxcPlan, made at need */
 };
 enum {
 	GXC_COMPILE_OK = 0,
@@ -505,6 +506,33 @@ int gxc_g1_count2(const struct GxcMesh *m, const struct GxcProg *g,
 		  struct GxcG1b *out);
 
 /*
+ * The box gxc_skin gives for the pass, without its arrays: the same sums, to
+ * within the last bits.
+ */
+void gxc_skin_box(const struct GxcMesh *m, const float *pal, uint32_t nb,
+		  int pass, float box[6]);
+/*
+ * A mesh's box without reading its vertices each frame: a box a bone, made
+ * once, of the vertices the bone moves. The posed bones' boxes together hold
+ * every posed vertex, with some room to spare.
+ */
+struct GxcBoneBox {
+	float mid[3], half[3];
+	uint8_t bone;
+};
+struct GxcBoneBoxes {
+	uint32_t n[2]; /* each pass's, the first's first in b */
+	struct GxcBoneBox b[];
+};
+/*
+ * NULL: no memory, or a vertex whose weights are not two shares of one. Free
+ * it with free().
+ */
+struct GxcBoneBoxes *gxc_bone_boxes(const struct GxcMesh *m, int mirror);
+void gxc_bone_box(const struct GxcBoneBoxes *bb, const float *pal, uint32_t nb,
+		  int pass, float box[6]);
+
+/*
  * The palette skin's core: what a mesh keeps once so that its
  * vertices are not skinned by the processor (the bind columns, the slot table,
  * each segment's display list), the composition of one half's palette block
@@ -540,6 +568,8 @@ struct GxcPalRest {
 	/* n * 16: their inverses (row-major, the translation row last) */
 	float *inv;
 	uint8_t *ok; /* n: the matrix could be inverted */
+	/* n * 12: the inverses as three rows of four (gxc_pal_fast), or NULL */
+	float *t;
 };
 struct GxcPalRest *gxc_pal_rest_make(const float *rest, uint32_t n);
 void gxc_pal_rest_free(struct GxcPalRest *r);
@@ -574,11 +604,19 @@ enum {
 	GXC_PAL_SHAPE_LIT = 0,
 	GXC_PAL_SHAPE_UNLIT = 1, /* PNMTXIDX, position, coordinate 0: 5 bytes */
 	/*
-	 * PNMTXIDX, the position alone (an unlit draw no stage of which reads a
-	 * coordinate): 3 bytes
+	 * PNMTXIDX, the position alone: 3 bytes. For the tests: such a vertex
+	 * hangs GX (HW2 errata 1.3), so the device never asks for it.
 	 */
 	GXC_PAL_SHAPE_POS = 2,
-	GXC_PAL_SHAPES = 3
+	/*
+	 * PNMTXIDX, TEX0MTXIDX, the position's and normal's indices: 6 bytes.
+	 * The coordinate is the normal through the texture matrix of the same
+	 * joint, which the list loads from CP array 14 (gxc_pal_env's rows).
+	 */
+	GXC_PAL_SHAPE_ENV = 3,
+	GXC_PAL_SHAPES = 4,
+	/* a joint's texture matrix: two rows of four floats */
+	GXC_PAL_ENV_BYTES = 32
 };
 struct GxcPalSeg {
 	/*
@@ -593,6 +631,16 @@ struct GxcPalSeg {
 	 */
 	uint32_t loads, nprim, nref, ntri, nops;
 };
+/*
+ * gxchars_pose.h's: a bone's matrix times one rest pose's inverse, as some of
+ * the mesh's slots use it
+ */
+struct GxcPalTerm {
+	uint8_t bone, rest;
+	uint8_t axis; /* the mirror axis, GXC_PAL_TERM_RIGID: no rest pose */
+	uint8_t pad;
+};
+enum { GXC_PAL_TERM_RIGID = 4 };
 struct GxcPal {
 	/*
 	 * the rest pose it was built with (the caller's: kept as long as the
@@ -619,6 +667,13 @@ struct GxcPal {
 	float gmax; /* the largest rest-pose gap |Ra pA - Rb pB| */
 	uint32_t bytes; /* the memory it holds (lists, columns, tables) */
 	uint32_t ntri, loads, nprim, nref; /* totals over the segments */
+	/*
+	 * gxchars_pose.h's, NULL without gxc_pal_fast: each half's terms, and
+	 * each slot's two in them, the first half's then the second's
+	 */
+	struct GxcPalTerm *term;
+	uint16_t (*sref)[2];
+	uint16_t nterm[2];
 };
 /*
  * m's palette data from its compiled stream g and the rest pose (rest may be
@@ -639,7 +694,16 @@ int gxc_pal_add_unlit(struct GxcPal *p, const struct GxcMesh *m,
  */
 int gxc_pal_add_shape(struct GxcPal *p, const struct GxcMesh *m,
 		      const struct GxcProg *g, int shape);
+/* a shape's lists given back, none of them given to GX yet: their bytes */
+uint32_t gxc_pal_drop_shape(struct GxcPal *p, int shape);
 void gxc_pal_free(struct GxcPal *p);
+/*
+ * The texture matrices of the shine's lists from a palette block's normal
+ * matrices: (s, t) = tg (n, 1), n the camera-space normal at length 1, as
+ * Direct3D gives it.
+ */
+void gxc_pal_env(float *restrict out, const float *restrict block,
+		 uint32_t slots, const float tg[2][4]);
 /*
  * the palette block of one half (0, or 1 for a mirrored mesh): nslots entries
  * of 24 floats (96 bytes: the position matrix at +0, the normal matrix at +48,
@@ -669,6 +733,13 @@ void gxc_pal_compose_counts(uint64_t *composes, uint64_t *kept, uint64_t *terms,
  * (the Wii's; elsewhere 1): 1 ok
  */
 int gxc_pal_selftest(char *why, unsigned int nwhy);
+/*
+ * 1: rest poses and meshes made from now on also hold what gxchars_pose.h
+ * needs, and gxc_pal_compose* takes its way for them. gxc_pose_selftest: its
+ * paired singles match their C models (elsewhere 1).
+ */
+extern int gxc_pal_fast;
+int gxc_pose_selftest(void);
 /*
  * the blends alone: o = wa qa + wb qb over 24 floats (asm_on: the paired
  * singles where built)

@@ -50,5 +50,8 @@
  * the silhouette pass's Begin and End (f_10033800, f_10033a70: the test's
  * guest_thiscall models them)
  */
+#define FFXI_CHARS_B_SHINE_BEGIN 0x10025a50u
+#define FFXI_CHARS_B_SHINE_XF 0xE1600u
 #define FFXI_CHARS_B_SIL_BEGIN 0x10033800u
+#define FFXI_WRAP_SIL_BEGIN FFXI_CHARS_B_SIL_BEGIN
 #define FFXI_CHARS_B_SIL_END 0x10033a70u

@@ -68,6 +68,19 @@ void d3d8_host_tss(uint32_t stage, uint32_t type, uint32_t v)
 		m->tss[stage][type] = 1;
 }
 
+void d3d8_host_effect(int on)
+{
+	g_effect_draw = (uint8_t)(on != 0);
+}
+
+#pragma weak gfx_feedback_hold
+void d3d8_host_scene_hold(int on)
+{
+	host_sync_worker();
+	if (gfx_feedback_hold)
+		gfx_feedback_hold(on);
+}
+
 int d3d8_host_plain_cube(uint32_t iface)
 {
 	host_sync_worker();
@@ -956,16 +969,39 @@ unsigned int d3d8_zgx_make(const struct D3d8ZgxOwe *at, uint32_t prim,
 							[d->vs.el[r].stream];
 			d->prim = prim, d->count = count, d->native = x;
 			const int market_strip =
-				market && prim == 5 && g_dev.cur.vs == 0x152u &&
+				market == 1 && prim == 5 &&
+				g_dev.cur.vs == 0x152u &&
 				g_dev.cur.stride[0] == 36 &&
 				g_dev.cur.stream[0] == at->vb &&
 				!d3d8_zgx_market_locked(at->vb);
+			const uint8_t lit = d->vs.lighting;
+
+			if (market == D3D8_ZGX_OWN)
+				d->vs.lighting = 0;
 			w = gfx_gx_zgx_make(d, x, mat, market_strip);
+			d->vs.lighting = lit;
 		}
 	}
 	g_zgx_selfn--;
 	g_zgst.makes++, g_zgst.made_refused += w != 0;
 	return w;
+}
+
+/* State's sun made the owed one, where it is another */
+static void zgx_settle_sun(const struct D3d8ZgxOwe *at)
+{
+	if (!at->has_sun ||
+	    (at->sun_slot < MAX_LIGHTS && (int)at->sun_slot < g_light_top &&
+	     !memcmp(g_dev.cur.light[at->sun_slot].v, at->sun, 104)))
+		return;
+	/*
+	 * (the books under the lights they were drawn with, before State moves)
+	 */
+	zgx_books_flush_now();
+	if (at != &g_zgo)
+		g_zgo = *at;
+	g_zgo_owed = 1;
+	zgx_settle();
 }
 
 /*
@@ -982,19 +1018,7 @@ unsigned int d3d8_zgx_lmake(const struct D3d8ZgxOwe *at, uint32_t prim,
 {
 	const State *s = &g_dev.cur;
 
-	if (at->has_sun &&
-	    (at->sun_slot >= MAX_LIGHTS || (int)at->sun_slot >= g_light_top ||
-	     memcmp(s->light[at->sun_slot].v, at->sun, 104))) {
-		/*
-		 * (the books under the lights they were drawn with, before
-		 * State moves)
-		 */
-		zgx_books_flush_now();
-		if (at != &g_zgo)
-			g_zgo = *at;
-		g_zgo_owed = 1;
-		zgx_settle();
-	}
+	zgx_settle_sun(at);
 	const uint32_t *rs = s->rs;
 
 	if (s->vs != 0x152u || !rs[137])
@@ -1011,6 +1035,63 @@ unsigned int d3d8_zgx_lmake(const struct D3d8ZgxOwe *at, uint32_t prim,
 	g_zgx_selfn--;
 	g_zgst.lmakes++, g_zgst.lmade_refused += w != 0;
 	return w;
+}
+
+/*
+ * State's enabled lights as the game gave them, those of `which` (a bit a light
+ * in d3d8_own_lamps' order); how many, 9: too many
+ */
+static uint32_t own_lights(uint32_t lights[8][26], uint32_t which)
+{
+	uint32_t n = 0, k = 0;
+
+	for (int i = 0; i < g_light_top; ++i) {
+		const Light *l = &g_dev.cur.light[i];
+
+		if (!l->enabled || l->v[0] < 1 || l->v[0] > 3)
+			continue;
+		if (k >= D3D8_OWN_LAMPS)
+			return 9;
+		if (!(which >> k++ & 1u))
+			continue;
+		if (n == 8)
+			return 9;
+		memcpy(lights[n++], l->v, sizeof(lights[0]));
+	}
+	return n;
+}
+
+/*
+ * The town's own light (host/zgx_own.h): the vertices' colours written over by
+ * the light State gives them. The lights and the world stay in the world's
+ * space, so the colours hold while the camera moves. wv (NULL: not checked):
+ * the same made through the camera, *worst the most a colour byte differs.
+ * 0 lit, else why not.
+ */
+unsigned int d3d8_zgx_own_light(const struct D3d8ZgxOwe *at, const float wv[16],
+				uint32_t which, uint32_t *words, uint32_t n,
+				uint32_t *worst)
+{
+	const State *s = &g_dev.cur;
+	uint32_t lights[8][26]; /* (D3DLIGHT8s) */
+	float world[16];
+	uint32_t nl = 0;
+
+	zgx_settle_sun(at);
+	if (s->vs != 0x152u || !s->rs[137])
+		return 103;
+	nl = own_lights(lights, which);
+	if (nl > 8)
+		return 104;
+	memcpy(world, at->world, sizeof(world));
+	GfxDraw *d = packet_light_state(s);
+
+	g_zgx_selfn++;
+	const int lit = gfx_gx_zgx_own_light(d, lights[0], nl, world, wv, words,
+					     n, worst);
+
+	g_zgx_selfn--;
+	return lit ? 0 : 105;
 }
 
 /*
@@ -1267,6 +1348,93 @@ uint64_t d3d8_zgx_lights_key_seeded(uint32_t sun_slot, const uint32_t *sun,
 
 	return h ? h : 1;
 }
+
+/*
+ * The lights of a draw of the town's: what all its pieces' keys share (the pass
+ * and the ambient), and each light's own part with where it reaches. No VIEW or
+ * PROJECTION. The sun moves a hair at a time, so its colour and direction are
+ * keyed to 1/256: under a shade of 255.
+ */
+void d3d8_own_lamps(uint32_t sun_slot, const uint32_t *sun, uint32_t pass,
+		    struct D3d8OwnLamps *o)
+{
+	const State *s = &g_dev.cur;
+	uint32_t a = 2166136261u, b = 0x9e3779b9u;
+
+	ZGX_LANES(a, b, pass);
+	ZGX_LANES(a, b, s->rs[139]);
+	ZGX_LANES(a, b, s->rs[143]);
+	o->base = (uint64_t)a << 32 | b;
+	o->n = 0;
+	for (int i = 0; i < g_light_top && o->n < D3D8_OWN_LAMPS; ++i) {
+		const Light *l = &s->light[i];
+		const uint32_t *v = (uint32_t)i == sun_slot && sun ? sun : l->v;
+
+		if (!l->enabled || l->v[0] < 1 || l->v[0] > 3)
+			continue;
+		a = 2166136261u, b = 0x9e3779b9u;
+		for (int k = 0; k < 26; ++k) {
+			const float f = u2f(v[k]);
+
+			if (v[0] == 3 && k && f > -100.0f && f < 100.0f)
+				ZGX_LANES(a, b,
+					  (uint32_t)(int32_t)floorf(f * 256.0f +
+								    0.5f));
+			else
+				ZGX_LANES(a, b, v[k]);
+		}
+		o->key[o->n] = (uint64_t)a << 32 | b;
+		o->range[o->n] = v[0] == 3 ? -1.0f : u2f(v[19]);
+		for (int k = 0; k < 3; ++k)
+			o->at[o->n][k] = u2f(v[13 + k]);
+		o->n++;
+	}
+}
+
+/*
+ * The key of a piece's light: of the lights that reach its box in the world,
+ * and which those are (a bit each). No box: all of them.
+ */
+uint64_t d3d8_own_reach(const struct D3d8OwnLamps *o, const float world[16],
+			const float *box, uint32_t *which)
+{
+	uint32_t a = (uint32_t)(o->base >> 32), b = (uint32_t)o->base;
+
+	*which = 0;
+	for (uint32_t i = 0; i < o->n; ++i) {
+		if (box && o->range[i] >= 0.0f &&
+		    !zgx_light_reaches(o->at[i], o->range[i], world, box))
+			continue;
+		*which |= 1u << i;
+		ZGX_LANES(a, b, (uint32_t)(o->key[i] >> 32));
+		ZGX_LANES(a, b, (uint32_t)o->key[i]);
+	}
+	return (uint64_t)a << 32 | b;
+}
+
+int d3d8_own_light(struct D3d8OwnLight *o, const float *box)
+{
+	static const uint8_t states[] = { 29, 141, 142, 145, 146, 147, 148 };
+	const State *s = &g_dev.cur;
+	uint32_t a = 0x811c9dc5u, b = 0x9e3779b9u, w[17], which;
+	struct D3d8OwnLamps lamps;
+
+	memcpy(o->world, s->xf[24], sizeof(o->world));
+	memcpy(w, s->xf[24], sizeof(o->world));
+	for (int i = 0; i < 16; ++i)
+		ZGX_LANES(a, b, w[i]);
+	/* The material and its sources, which a pass's number stands for. */
+	memcpy(w, s->mat, sizeof(w));
+	for (int i = 0; i < 17; ++i)
+		ZGX_LANES(a, b, w[i]);
+	for (unsigned int i = 0; i < sizeof(states); ++i)
+		ZGX_LANES(a, b, s->rs[states[i]]);
+	o->place = (uint64_t)a << 32 | b;
+	d3d8_own_lamps(MAX_LIGHTS, NULL, a ^ b, &lamps);
+	o->light = d3d8_own_reach(&lamps, o->world, box, &which);
+	o->n = own_lights(o->lights, which);
+	return o->n <= 8;
+}
 #undef ZGX_LANES
 void d3d8_zgx_half(int half)
 {
@@ -1455,8 +1623,8 @@ uint32_t d3d8_world_index_size(uint32_t iface)
  */
 static int g_native_resend_carry;
 
-int d3d8_native_group(const struct GfxNative *gr, uint32_t draws,
-		      uint32_t verts)
+static int native_group_now(const struct GfxNative *gr, uint32_t draws,
+			    uint32_t verts)
 {
 	zseg_forget(); /* (the host's own draw) */
 	if (!g_native_be || !gr || !gr->nops)
@@ -1611,6 +1779,21 @@ int d3d8_native_group(const struct GfxNative *gr, uint32_t draws,
 	return drawn;
 }
 
+int d3d8_native_group(const struct GfxNative *gr, uint32_t draws,
+		      uint32_t verts)
+{
+#if defined(FFXI_WII)
+	if (slow_on()) {
+		const uint64_t t0 = rt_monotonic_ns();
+		const int r = native_group_now(gr, draws, verts);
+
+		slow_note(SLOW_GROUPS, verts, rt_monotonic_ns() - t0);
+		return r;
+	}
+#endif
+	return native_group_now(gr, draws, verts);
+}
+
 /*
  * --- the characters' groups on the packet runtime
  * ------------------------------------------------------------------- A stage B
@@ -1646,6 +1829,12 @@ enum {
 	 * tr_late)
 	 */
 	CQM_LATE_OUT = 256,
+	CQM_HOLD_STALE = 512, /* a held hit's own generations not compared */
+	/* a mesh's run: the first group's texture factor for all of them, */
+	CQM_MESH_TF = 1024,
+	CQM_MESH_TG = 2048, /* the textures' generations not compared, */
+	CQM_MESH_RSET = 4096, /* the last run's read set kept, */
+	CQM_MESH_LKEY = 8192, /* the last run's light key kept */
 };
 enum {
 	CQ_G_NONE = 0,
@@ -1702,6 +1891,7 @@ static struct {
 	const struct D3d8CpktFns *fn;
 	int on, timed, log;
 	int pal_off;
+	uint32_t fast; /* D3D8_CHARS_* (d3d8_chars_fast) */
 	uint32_t dry_every, dry_tick, dry_n, frame;
 	/*
 	 * the read set's id: its hash made again when g_cgen or the stage count
@@ -1841,6 +2031,34 @@ int d3d8_cpkt_get(void)
 {
 	return g_cq.fn && g_cq.hd && g_cq.on;
 }
+/*
+ * D3D8_CHARS_HOLD: what a hit's gates and tag found, for the next group.
+ * A segment of character draws stays open only while the walk's own setters are
+ * all that has come, and g_zseg moves at every other entry and at every write
+ * to what the gates read. So the gates, the back end's targets, the vertex
+ * shader and the viewport are the last hit's until then. The stage count also
+ * needs g_cgen, and the lights' kinds g_lgen.
+ */
+static struct {
+	int ok, op1, top;
+	uint32_t cgen, lgen, vs, vs_word, lights, nst;
+	uint32_t vp[6], scaled[6];
+} g_ch;
+
+static int cq_held(void)
+{
+	return (g_cq.fast & D3D8_CHARS_HOLD) && g_ch.ok && g_ch_seg == g_zseg &&
+	       g_zq.open && g_zq.kind == 1;
+}
+
+void d3d8_chars_fast(uint32_t bits)
+{
+	if (g_zq.open && g_zq.kind == 1)
+		zq_exit(1);
+	g_cq.fast = bits;
+	g_ch.ok = 0;
+}
+
 void d3d8_cpkt_palette(int on)
 {
 	if (g_zq.open && g_zq.kind == 1)
@@ -1860,46 +2078,87 @@ void d3d8_cpkt_stats(struct D3d8CpktFront *out)
  * holds slots 0..14: the group is the whole path's, the gate "light past 14"),
  * else 0
  */
-static int cq_vword(const State *s, uint32_t v[5])
+static int cq_lights_word(const State *s, uint32_t *word)
 {
-	v[0] = (s->tss[0][2] & 0xFFu) | (s->tss[0][5] & 0xFFu) << 8 |
-	       (s->tss[1][1] & 0xFFu) << 16 | (s->tss[1][3] & 0xFFu) << 24;
-	v[1] = (s->tss[1][4] & 0xFFu) | (s->tss[1][6] & 0xFFu) << 8 |
-	       (s->tss[1][24] & 0xFFFFu) << 16;
-	v[2] = (g_cq_mut & CQM_V_TCI_OUT) ? 0 : s->tss[1][11];
-	/*
-	 * the vertex shader: an FVF by its code; a declaration (an odd handle,
-	 * the characters' streams) by its serial, its handle another
-	 * declaration's once deleted and its slot made again (odd either way:
-	 * never an FVF's)
-	 */
-	const Shader *sh = (s->vs & 1) ? vs_of(s->vs) : NULL;
-
-	v[3] = sh ? sh->serial << 1 | 1u : s->vs;
-	/*
-	 * the lights' structure fill_lights reads (each slot below the top: on
-	 * and of a type it takes) and stage 1's texture transform where its
-	 * flags read it (a hash: 0 otherwise)
-	 */
 	uint32_t l = 0;
 
+	/* each slot below the top: on, and of a type fill_lights takes */
 	for (int i = 0; i < g_light_top && i < 15; ++i)
 		l |= (s->light[i].enabled && s->light[i].v[0] >= 1 &&
 				      s->light[i].v[0] <= 3 ?
 			      s->light[i].v[0] :
 			      0u)
 		     << (2 * i);
-	v[4] = l ^ (uint32_t)g_light_top << 30;
-	if (s->tss[1][24] & 0xFFu) {
+	*word = l ^ (uint32_t)g_light_top << 30;
+	for (int i = 15; i < g_light_top && i < MAX_LIGHTS; ++i)
+		if (s->light[i].enabled && s->light[i].v[0] >= 1 &&
+		    s->light[i].v[0] <= 3)
+			return 1;
+	return 0;
+}
+
+/*
+ * Stage 1's reflection cube, which GX never samples: the back end binds 2D
+ * textures alone there. Its matrix follows the camera, so a packet named by it
+ * is made again every frame.
+ */
+static int cq_unused_cube(const State *s)
+{
+	if (s->tss[1][24] != 3 || s->tss[1][11] != 0x30001)
+		return 0;
+	const Obj *t = obj(s->tex[1]);
+
+	return t && t->kind == O_CUBE && t->gpu && !t->dirty && !t->repl;
+}
+
+/*
+ * g_ch's words of the vertex shader and of the lights' structure, made again
+ * where a held hit's do not stand; 1 for a light past the word's slots
+ */
+static int cq_vs_lights(const State *s, int held)
+{
+	/*
+	 * the vertex shader: an FVF by its code; a declaration (an odd handle,
+	 * the characters' streams) by its serial, its handle another
+	 * declaration's once deleted and its slot made again (odd either way:
+	 * never an FVF's)
+	 */
+	if (!held || ((g_ch.vs != s->vs || g_ch.lgen != g_lgen ||
+		       g_ch.top != g_light_top) &&
+		      !(g_cq_mut & CQM_HOLD_STALE))) {
+		const Shader *sh = (s->vs & 1) ? vs_of(s->vs) : NULL;
+
+		if (cq_lights_word(s, &g_ch.lights))
+			return 1;
+		g_ch.vs = s->vs;
+		g_ch.vs_word = sh ? sh->serial << 1 | 1u : s->vs;
+		g_ch.lgen = g_lgen, g_ch.top = g_light_top;
+	}
+	return 0;
+}
+
+static int cq_vword(const State *s, uint32_t v[5], int pal, int held)
+{
+	v[0] = (s->tss[0][2] & 0xFFu) | (s->tss[0][5] & 0xFFu) << 8 |
+	       (s->tss[1][1] & 0xFFu) << 16 | (s->tss[1][3] & 0xFFu) << 24;
+	v[1] = (s->tss[1][4] & 0xFFu) | (s->tss[1][6] & 0xFFu) << 8 |
+	       (s->tss[1][24] & 0xFFFFu) << 16;
+	v[2] = (g_cq_mut & CQM_V_TCI_OUT) ? 0 : s->tss[1][11];
+	if (cq_vs_lights(s, held))
+		return 1;
+	v[3] = g_ch.vs_word;
+	/*
+	 * the lights' structure, and stage 1's texture transform where its
+	 * flags read it (a hash: 0 otherwise)
+	 */
+	v[4] = g_ch.lights;
+	if ((s->tss[1][24] & 0xFFu) &&
+	    !((g_cq.fast & D3D8_CHARS_CUBE) && pal && cq_unused_cube(s))) {
 		struct Z4Hash h = { 0x6A09E667u, 0xBB67AE85u };
 
 		z4h_put(&h, s->xf[17], 64);
 		v[4] ^= (uint32_t)(z4h_done(&h) >> 1) | 1u;
 	}
-	for (int i = 15; i < g_light_top && i < MAX_LIGHTS; ++i)
-		if (s->light[i].enabled && s->light[i].v[0] >= 1 &&
-		    s->light[i].v[0] <= 3)
-			return 1;
 	return 0;
 }
 
@@ -2088,12 +2347,77 @@ static uint64_t cq_lkey(const State *s, uint32_t pass, const float *wv)
 	return g_cq.lk.key;
 }
 
+static void fade_add(Obj *wt, const int32_t r[4])
+{
+	if (wt->wr[2] <= wt->wr[0] || wt->wr[3] <= wt->wr[1]) {
+		memcpy(wt->wr, r, sizeof(wt->wr));
+		return;
+	}
+	for (int i = 0; i < 2; ++i) {
+		wt->wr[i] = r[i] < wt->wr[i] ? r[i] : wt->wr[i];
+		wt->wr[2 + i] = r[2 + i] > wt->wr[2 + i] ? r[2 + i] :
+							   wt->wr[2 + i];
+	}
+}
+
+/*
+ * A fading actor's group on the way of the others: its boxes added to what the
+ * fade's target holds, as d3d8_native_group does. A mesh's groups share one
+ * box. 0: a box is missing, the whole path's.
+ */
+static int fade_boxes(const struct GfxNative *gr, Obj *wt)
+{
+	static struct {
+		float box[6];
+		const Obj *wt;
+		uint32_t serial;
+		int32_t r[4];
+	} last[2];
+	const State *s = &g_dev.cur;
+	const float *wv = z4h_wv();
+	GfxDraw *d = &g_hd;
+
+	for (int h = 0; h < 2; ++h) {
+		const struct GfxNative *x = h ? gr->half : gr;
+
+		if (!x)
+			break;
+		if (!x->box)
+			return 0;
+		if (last[h].wt != wt || last[h].serial != g_z4h.wvc.serial ||
+		    memcmp(last[h].box, x->box, sizeof(last[h].box))) {
+			float acc[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+			float m[16];
+
+			mat_mul(m, wv, s->xf[3]);
+			memcpy(d->vp, s->vp, sizeof(d->vp));
+			for (int k = 0; k < 8; ++k)
+				if (!rect_add(m, x->box[(k & 1) ? 3 : 0],
+					      x->box[(k & 2) ? 4 : 1],
+					      x->box[(k & 4) ? 5 : 2], acc))
+					return 0;
+			if (!rect_end(d, acc, last[h].r))
+				return 0;
+			memcpy(last[h].box, x->box, sizeof(last[h].box));
+			last[h].wt = wt;
+			last[h].serial = g_z4h.wvc.serial;
+		}
+		fade_add(wt, last[h].r);
+	}
+	return 1;
+}
+
 /*
  * the gates: what of d3d8_native_group's path would draw the group another way
  * (or not at all), asked at each group
  */
-static unsigned int cq_gate(const struct GfxNative *gr)
+static unsigned int cq_gate(const struct GfxNative *gr, int held)
 {
+	if (held)
+		return gr->interleave	    ? CQ_G_INTERLEAVE :
+		       gr->nops > 64	    ? CQ_G_OPS :
+		       !g_dev.cur.stream[0] ? CQ_G_STREAM :
+					      CQ_G_NONE;
 	if (g_gpu_skip)
 		return CQ_G_SKIP;
 	if (g_cap)
@@ -2110,13 +2434,9 @@ static unsigned int cq_gate(const struct GfxNative *gr)
 	if (g_state_touch)
 		return CQ_G_TOUCH;
 	if (g_fade_scissor) {
-		const Obj *wt = wr_target();
+		Obj *wt = wr_target();
 
-		if (wt && wt->wr_known)
-			/*
-			 * (the fading actor's rectangle follows each group's
-			 * boxes)
-			 */
+		if (wt && wt->wr_known && !fade_boxes(gr, wt))
 			return CQ_G_FADE;
 	}
 	{
@@ -2169,23 +2489,26 @@ static const GfxLight *cq_lights(const State *s)
 	return g_zq.lc->light;
 }
 
+static inline int cq_way_is(const struct D3d8CpktWay *w,
+			    const struct D3d8CpktWay *tag)
+{
+	return (w->slot || w->frame) && w->tex0 == tag->tex0 &&
+	       w->crset == tag->crset && w->half == tag->half &&
+	       w->v[4] == tag->v[4] && w->v[0] == tag->v[0] &&
+	       w->v[1] == tag->v[1] && w->v[2] == tag->v[2] &&
+	       w->v[3] == tag->v[3] && w->tex1 == tag->tex1 &&
+	       w->nst == tag->nst && w->halves == tag->halves &&
+	       w->pal == tag->pal && w->tg[0] == tag->tg[0] &&
+	       w->tg[1] == tag->tg[1] && w->tg[2] == tag->tg[2] &&
+	       w->tg[3] == tag->tg[3];
+}
+
 static inline int cq_find(const struct D3d8CpktWays *ws,
 			  const struct D3d8CpktWay *tag)
 {
-	for (int j = 0; j < D3D8_CPKT_WAYS; ++j) {
-		const struct D3d8CpktWay *w = &ws->w[j];
-
-		if ((w->slot || w->frame) && w->tex0 == tag->tex0 &&
-		    w->crset == tag->crset && w->half == tag->half &&
-		    w->v[4] == tag->v[4] && w->v[0] == tag->v[0] &&
-		    w->v[1] == tag->v[1] && w->v[2] == tag->v[2] &&
-		    w->v[3] == tag->v[3] && w->tex1 == tag->tex1 &&
-		    w->nst == tag->nst && w->halves == tag->halves &&
-		    w->pal == tag->pal && w->tg[0] == tag->tg[0] &&
-		    w->tg[1] == tag->tg[1] && w->tg[2] == tag->tg[2] &&
-		    w->tg[3] == tag->tg[3])
+	for (int j = 0; j < D3D8_CPKT_WAYS; ++j)
+		if (cq_way_is(&ws->w[j], tag))
 			return j;
-	}
 	return -1;
 }
 
@@ -2265,8 +2588,29 @@ static int cq_whole(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
  * the dry check's compare of the whole path's packet (g_draw) with the hit's
  * (hd), field by field (z4h_dry_finish's)
  */
+/* the dry check of a held hit: what it took from the last one, asked again */
+static int cq_hold_wrong(const struct GfxNative *gr, uint32_t nst)
+{
+	const State *s = &g_dev.cur;
+	const Shader *sh = (s->vs & 1) ? vs_of(s->vs) : NULL;
+	uint32_t n = 0, lights, vp[6];
+	GfxTex *c, *z;
+	uint32_t cf, cl;
+
+	while (n < 8 && s->tss[n][1] != 1)
+		n++;
+	memcpy(vp, s->vp, sizeof(vp));
+	scale_to_target(vp, NULL, 0);
+	targets_of(&c, &cf, &cl, &z);
+	return cq_gate(gr, 0) != CQ_G_NONE || n != nst ||
+	       cq_lights_word(s, &lights) || lights != g_ch.lights ||
+	       g_ch.vs_word != (sh ? sh->serial << 1 | 1u : s->vs) ||
+	       memcmp(vp, g_cq.vp, sizeof(vp)) || c != g_targets.c ||
+	       cf != g_targets.cf || cl != g_targets.cl || z != g_targets.z;
+}
+
 static void cq_dry_compare(const GfxDraw *hd, uint64_t fresh_rs, uint64_t lkey,
-			   uint64_t lkey_fresh)
+			   uint64_t lkey_fresh, int hold_wrong)
 {
 	struct D3d8CpktFront *st = &g_cq.st;
 	const GfxDraw *r = &g_draw;
@@ -2284,6 +2628,8 @@ static void cq_dry_compare(const GfxDraw *hd, uint64_t fresh_rs, uint64_t lkey,
 		"the read set's cached id (a store it reads did not move g_cgen)");
 	CQ_DIFF(lkey != lkey_fresh,
 		"the light set's cached key (an input's generation did not move)");
+	CQ_DIFF(hold_wrong,
+		"the last hit's checks, held (g_zseg did not move)");
 	st->dry_rset_stale += fresh_rs != g_cq.rs.h,
 		st->dry_lkey += lkey != lkey_fresh;
 	CQ_DIFF(memcmp(&r->vs, &hd->vs, sizeof(r->vs)),
@@ -2354,6 +2700,54 @@ static void cq_dry_compare(const GfxDraw *hd, uint64_t fresh_rs, uint64_t lkey,
 	}
 }
 
+/*
+ * d3d8_native_group's prelude, in its order, before anything reads the state or
+ * the scene: the group classed a character's (the world's clock), its world's
+ * batch (for a group not so classed) and the menus' batch out first (their
+ * draws may move the scene, the target, GX: the gates are asked after them, as
+ * the whole path asks its own)
+ */
+static inline void cq_prelude(void)
+{
+	g_draw_zone = g_world_range[1][0] ? 2 : 0;
+	if (g_world_timing && g_draw_zone != g_world_timing)
+		gfx_world_time(0), g_world_timing = 0;
+	if (g_draw_zone && g_world_time_on && !g_world_timing)
+		gfx_world_time(g_draw_zone), g_world_timing = g_draw_zone;
+	WORLD_FLUSH();
+	UI_FLUSH(D3D8_UB_DRAW);
+	PB_FLUSH();
+	g_ub_cand = -1;
+}
+
+/* a hit's fog colour and viewport (g_cq.fc, g_cq.vp), as build_draw's */
+static inline void cq_view_values(const State *s, int held)
+{
+	const uint32_t *rs = s->rs;
+
+	if (!g_cq.fc_ok || g_cq.fc_rs != rs[34])
+		color4(g_cq.fc, rs[34]), g_cq.fc_rs = rs[34], g_cq.fc_ok = 1;
+	if (held && !memcmp(g_ch.vp, s->vp, sizeof(g_ch.vp))) {
+		memcpy(g_cq.vp, g_ch.scaled, sizeof(g_cq.vp));
+	} else {
+		memcpy(g_cq.vp, s->vp, sizeof(g_cq.vp));
+		scale_to_target(g_cq.vp, NULL, 0);
+	}
+}
+
+/* what a hit's checks found, for the next (D3D8_CHARS_HOLD) */
+static inline void cq_hold(const State *s, uint32_t nst, int op1, int held)
+{
+	if ((g_cq.fast & D3D8_CHARS_HOLD) && !held) {
+		g_ch.ok = 1, g_ch_seg = g_zseg;
+		memcpy(g_ch.vp, s->vp, sizeof(g_ch.vp));
+		memcpy(g_ch.scaled, g_cq.vp, sizeof(g_ch.scaled));
+	}
+	g_ch.cgen = g_cgen, g_ch.nst = nst, g_ch.op1 = op1;
+}
+
+#include "d3d8_charmesh.inc"
+
 #if defined(XI_HITCLOCK_PROBES)
 static inline int chars_group_body(const struct GfxNative *gr, uint32_t draws,
 				   uint32_t verts, void **ways_pp)
@@ -2371,22 +2765,7 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 
 	st->groups++;
 	g_cq.t_front = t0;
-	/*
-	 * d3d8_native_group's prelude, in its order, before anything reads the
-	 * state or the scene: the group classed a character's (the world's
-	 * clock), its world's batch (for a group not so classed) and the menus'
-	 * batch out first (their draws may move the scene, the target, GX: the
-	 * gates below are asked after them, as the whole path asks its own)
-	 */
-	g_draw_zone = g_world_range[1][0] ? 2 : 0;
-	if (g_world_timing && g_draw_zone != g_world_timing)
-		gfx_world_time(0), g_world_timing = 0;
-	if (g_draw_zone && g_world_time_on && !g_world_timing)
-		gfx_world_time(g_draw_zone), g_world_timing = g_draw_zone;
-	WORLD_FLUSH();
-	UI_FLUSH(D3D8_UB_DRAW);
-	PB_FLUSH();
-	g_ub_cand = -1;
+	cq_prelude();
 	struct D3d8CpktWays *ws = (struct D3d8CpktWays *)*ways_pp;
 
 	if (!ws) {
@@ -2398,7 +2777,9 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		*ways_pp = ws;
 		st->ways_made++, st->ways_bytes += sizeof(*ws);
 	}
-	unsigned int gate = cq_gate(gr);
+	/* (asked after the flushes above, which may move g_zseg) */
+	int held = cq_held();
+	unsigned int gate = cq_gate(gr, held);
 
 	if (!gate && gr->pal && g_cq.pal_off)
 		gate = CQ_G_PALETTE;
@@ -2408,9 +2789,14 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		       cq_whole(gr, draws, verts, NULL, -1, NULL, 0, NULL);
 	State *s = &g_dev.cur;
 	uint32_t nst = 0;
+	const int op1 = s->tss[1][1] != 1;
 
-	while (nst < 8 && s->tss[nst][1] != 1)
-		nst++;
+	if (held && ((g_ch.cgen == g_cgen && g_ch.op1 == op1) ||
+		     (g_cq_mut & CQM_HOLD_STALE)))
+		nst = g_ch.nst;
+	else
+		while (nst < 8 && s->tss[nst][1] != 1)
+			nst++;
 	if (nst > 4)
 		return st->gate[CQ_G_STAGES]++,
 		       cq_whole(gr, draws, verts, NULL, -1, NULL, 0, NULL);
@@ -2419,7 +2805,7 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 	int dirty = 0;
 
 	memset(&tag, 0, sizeof(tag));
-	if (cq_vword(s, tag.v))
+	if (cq_vword(s, tag.v, gr->pal != NULL, held))
 		return st->gate[CQ_G_LIGHTS]++,
 		       cq_whole(gr, draws, verts, NULL, -1, NULL, 0, NULL);
 	tag.tex0 = s->tex[0],
@@ -2455,6 +2841,7 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 			if (g_zq.open)
 				zq_exit(0);
 			h = g_cq.fn->prepare(lkey, wv, packet_light_state(s));
+			held = cq_held();
 		}
 		tag.half = h >= 0 ? (uint8_t)h : 0xFF;
 	}
@@ -2551,10 +2938,7 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 
 	if (!g_cq.tf_ok || g_cq.tf_rs != rs[60])
 		color4(g_cq.tf, rs[60]), g_cq.tf_rs = rs[60], g_cq.tf_ok = 1;
-	if (!g_cq.fc_ok || g_cq.fc_rs != rs[34])
-		color4(g_cq.fc, rs[34]), g_cq.fc_rs = rs[34], g_cq.fc_ok = 1;
-	memcpy(g_cq.vp, s->vp, sizeof(g_cq.vp));
-	scale_to_target(g_cq.vp, NULL, 0);
+	cq_view_values(s, held);
 	struct D3d8CpktIn in;
 
 	in.wv = wv, in.proj = s->xf[3], in.vp = g_cq.vp,
@@ -2571,7 +2955,9 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		 * settled)
 		 */
 		zq_exit(1);
-	if (g_cq.dry_every && ++g_cq.dry_tick >= g_cq.dry_every) {
+	const int noted = g_cm.n && cq_mesh_same(gr, rec, &in, draws, verts);
+
+	if (g_cq.dry_every && (++g_cq.dry_tick >= g_cq.dry_every || noted)) {
 		g_cq.dry_tick = 0;
 		for (int k = 0; k < 3; ++k) {
 			if (!g_cq.snap[k])
@@ -2584,6 +2970,7 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		}
 		st->dry++;
 		const uint64_t fresh = cq_rhash(nst);
+		const int hold_wrong = held && cq_hold_wrong(gr, nst);
 
 		z4h_values(hd, s,
 			   /*
@@ -2611,13 +2998,14 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		uint32_t gen;
 		unsigned int why;
 		(void)g_cq.fn->taken(&gen, &why);
-		cq_dry_compare(hd, fresh, lkey, lkey_fresh);
+		cq_dry_compare(hd, fresh, lkey, lkey_fresh, hold_wrong);
 		return r;
 	}
 	const uint64_t t1 = t0 ? gfx_now_ns() : 0;
 
 	g_cq.t_front = 0;
-	apply_targets();
+	if (!held)
+		apply_targets();
 	g_merge.on = 0;
 	g_merge.stride = 0;
 	HC_END(WL_HC_CFRONT);
@@ -2635,6 +3023,7 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		 * under the same tag is "tag incomplete", the same record's
 		 * again a refusal of the run's)
 		 */
+		g_ch.ok = 0;
 		g_zq.open = 0;
 		g_draw_zone = 0;
 		st->refused[0]++;
@@ -2646,6 +3035,8 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 	g_zq.kind = 1;
 	cq_note(hd, lights, draws, verts);
 	g_draw_zone = 0;
+	cq_hold(s, nst, op1, held);
+	st->held += (uint64_t)held;
 	ws->mru = (uint8_t)sel;
 	w->frame = g_cq.frame;
 	st->hits++, st->pal_hits += gr->pal != NULL;
@@ -2685,8 +3076,8 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 int d3d8_native_shadow(struct GfxNative *gr)
 {
 	zseg_forget(); /* (the host's own draw) */
-	if (!g_native_be || !gr || !gr->shadow || !gr->nsrec || !gr->srec ||
-	    !gr->sverts || !gr->result)
+	if (!g_native_be || !gr || !gr->shadow || !gr->result ||
+	    (!gr->cast && (!gr->nsrec || !gr->srec || !gr->sverts)))
 		return 0;
 	gr->result[0] = gr->result[1] = gr->result[2] = gr->result[3] = 0;
 	if (g_gpu_skip || g_dev.cur.vs != 0x142u || g_ub_cand >= 0)
@@ -2709,7 +3100,7 @@ int d3d8_native_shadow(struct GfxNative *gr)
 	PB_FLUSH();
 	g_ub_cand = -1;
 	struct GfxShadowRec *rec = (struct GfxShadowRec *)(uintptr_t)gr->srec;
-	uint32_t tris = 0;
+	uint32_t tris = gr->cast ? 1 : 0;
 
 	for (uint32_t k = 0; k < gr->nsrec; ++k) {
 		mat_mul(rec[k].wv, rec[k].world,
@@ -2748,10 +3139,12 @@ int d3d8_native_shadow(struct GfxNative *gr)
 		for (uint32_t i = 0; i < gr->nsrec; ++i)
 			scene_note(d);
 		/* (the first record's world and culling: the packet's) */
-		memcpy(d->u.wv, rec[0].wv, 64);
-		mat_mul(d->u.wvp, rec[0].wv, g_dev.cur.xf[3]);
-		g_build_u_gen = 0;
-		d->cull = (uint8_t)rec[0].cull;
+		if (!gr->cast) {
+			memcpy(d->u.wv, rec[0].wv, 64);
+			mat_mul(d->u.wvp, rec[0].wv, g_dev.cur.xf[3]);
+			g_build_u_gen = 0;
+			d->cull = (uint8_t)rec[0].cull;
+		}
 		if (!d->scissor[2]) {
 			Obj *rt = obj(g_dev.rt);
 			Obj *st = rt && rt->container ? obj(rt->container) :
@@ -2797,6 +3190,64 @@ struct D3d8Saved {
 	Light light[8];
 	uint32_t clip[6][4], stream[4], stride[4], ib, base_vertex, vs, ps;
 };
+
+static const uint8_t KEPT_RS[] = { 7,  9,  14, 15, 19, 20, 22,	23, 24,
+				   25, 27, 28, 29, 47, 60, 128, 137 };
+static const uint8_t KEPT_TSS[] = { 1, 2, 3, 4, 5, 6, 11, 13, 14, 24 };
+
+void d3d8_host_keep(struct D3d8Kept *k)
+{
+	host_sync_worker();
+	zd_settle();
+	const State *s = &g_dev.cur;
+
+	for (size_t i = 0; i < sizeof(KEPT_RS); ++i)
+		k->rs[i] = s->rs[KEPT_RS[i]];
+	for (int i = 0; i < 3; ++i)
+		for (size_t t = 0; t < sizeof(KEPT_TSS); ++t)
+			k->tss[i][t] = s->tss[i][KEPT_TSS[t]];
+	for (int i = 0; i < 2; ++i) {
+		k->tex[i] = s->tex[i];
+		obj_addref(k->tex[i]);
+	}
+	for (int i = 0; i < 3; ++i) {
+		k->stream[i] = s->stream[i];
+		k->stride[i] = s->stride[i];
+		obj_addref(k->stream[i]);
+	}
+	k->ib = s->ib;
+	k->base = s->base_vertex;
+	k->vs = s->vs;
+	obj_addref(k->ib);
+	d3d8_host_get_transform(256, k->world);
+	d3d8_host_get_transform(2, k->view);
+	d3d8_host_get_transform(3, k->proj);
+	d3d8_host_get_transform(16, k->tex0);
+}
+
+void d3d8_host_put(const struct D3d8Kept *k)
+{
+	for (uint32_t i = 0; i < sizeof(KEPT_RS); ++i)
+		d3d8_host_rs(KEPT_RS[i], k->rs[i]);
+	for (uint32_t i = 0; i < 3; ++i)
+		for (uint32_t t = 0; t < sizeof(KEPT_TSS); ++t)
+			d3d8_host_tss(i, KEPT_TSS[t], k->tss[i][t]);
+	for (uint32_t i = 0; i < 2; ++i) {
+		d3d8_host_texture(i, k->tex[i]);
+		obj_release(k->tex[i]);
+	}
+	d3d8_host_vs(k->vs);
+	for (uint32_t i = 0; i < 3; ++i) {
+		d3d8_host_stream(i, k->stream[i], k->stride[i]);
+		obj_release(k->stream[i]);
+	}
+	d3d8_host_indices(k->ib, k->base);
+	obj_release(k->ib);
+	d3d8_host_transform(256, k->world);
+	d3d8_host_transform(2, k->view);
+	d3d8_host_transform(3, k->proj);
+	d3d8_host_transform(16, k->tex0);
+}
 
 uint32_t d3d8_state_bytes(void)
 {

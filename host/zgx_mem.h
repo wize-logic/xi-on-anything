@@ -22,6 +22,11 @@
  * there (zgx_plans_give) the plans not drawn for that long are given back to
  * the heap - its free blocks, which the arena's count does not see, for the
  * heap's next allocations.
+ *
+ * The reserve (zgx_plans_reserve): one block of the cap's size, taken at the
+ * start. The table and the plans come from it first, and a freed plan goes
+ * back to it. Without it a zone-in under the floor loses every plan for good:
+ * they are freed to the heap, and the rule then refuses the new zone's.
  */
 #pragma once
 #include <stdint.h>
@@ -65,7 +70,19 @@ enum {
 	ZGXR_N
 };
 
+/* a free run of the reserve, its list in address order */
+struct ZgxFree {
+	struct ZgxFree *next;
+	uint32_t bytes;
+};
+/* the reserve's blocks: whole cache lines */
+#define ZGX_GRAIN 32u
+_Static_assert(sizeof(struct ZgxFree) <= ZGX_GRAIN, "a run holds its link");
+
 struct ZgxPlans {
+	/* the reserve [lo, hi) and its free runs; NULL without one */
+	uint8_t *lo, *hi;
+	struct ZgxFree *runs;
 	/* ZGX_PLAN_BUCKETS buckets (allocated with the first plan) */
 	struct ZgxPlanHead **at;
 	uint32_t head_bytes, sub_bytes, cap;
@@ -123,6 +140,87 @@ static inline void zgx_plans_init(struct ZgxPlans *p, uint32_t head_bytes,
 	p->head_bytes = head_bytes;
 	p->sub_bytes = sub_bytes;
 	p->cap = zgx_env_u32("FFXI_GX_ZONEGX_PLAN_KB", ZGX_PLAN_KB) << 10;
+}
+
+/*
+ * Gives the plans their reserve: mem, bytes of it (32-byte aligned), theirs for
+ * good. Call before the first plan. The table takes its start.
+ */
+static ZGX_COLD void zgx_plans_reserve(struct ZgxPlans *p, void *mem,
+				       uint32_t bytes)
+{
+	const uint32_t tb = ZGX_PLAN_BUCKETS * (uint32_t)sizeof(*p->at);
+
+	bytes &= ~(ZGX_GRAIN - 1u);
+	if (!mem || p->at || bytes < tb + ZGX_GRAIN)
+		return;
+	memset(mem, 0, tb);
+	p->at = (struct ZgxPlanHead **)mem;
+	p->held += tb;
+	p->lo = (uint8_t *)mem + tb;
+	p->hi = (uint8_t *)mem + bytes;
+	p->runs = (struct ZgxFree *)p->lo;
+	p->runs->next = NULL;
+	p->runs->bytes = bytes - tb;
+}
+
+/* A block of *bytes (rounded up) from the reserve's first run that holds it. */
+static ZGX_COLD struct ZgxPlanHead *zgx_reserve_take(struct ZgxPlans *p,
+						     uint32_t *bytes)
+{
+	const uint32_t n = (*bytes + ZGX_GRAIN - 1u) & ~(ZGX_GRAIN - 1u);
+
+	for (struct ZgxFree **at = &p->runs; *at; at = &(*at)->next) {
+		struct ZgxFree *f = *at;
+
+		if (f->bytes < n)
+			continue;
+		if (f->bytes > n) {
+			struct ZgxFree *rest =
+				(struct ZgxFree *)((uint8_t *)f + n);
+
+			rest->next = f->next;
+			rest->bytes = f->bytes - n;
+			*at = rest;
+		} else {
+			*at = f->next;
+		}
+		*bytes = n;
+		return (struct ZgxPlanHead *)f;
+	}
+	return NULL;
+}
+
+/* A plan's block given back: to the reserve, joined with its neighbours. */
+static ZGX_COLD void zgx_plan_free(struct ZgxPlans *p, struct ZgxPlanHead *h)
+{
+	uint8_t *b = (uint8_t *)h;
+
+	if (!h || b < p->lo || b >= p->hi) {
+		free(h);
+		return;
+	}
+	const uint32_t n = h->bytes;
+	struct ZgxFree *f = (struct ZgxFree *)b, *prev = NULL, *next = p->runs;
+
+	while (next && (uint8_t *)next < b) {
+		prev = next;
+		next = next->next;
+	}
+	f->next = next;
+	f->bytes = n;
+	if (next && b + n == (uint8_t *)next) {
+		f->bytes += next->bytes;
+		f->next = next->next;
+	}
+	if (!prev) {
+		p->runs = f;
+	} else if ((uint8_t *)prev + prev->bytes == b) {
+		prev->bytes += f->bytes;
+		prev->next = f->next;
+	} else {
+		prev->next = f;
+	}
 }
 
 static inline uint32_t zgx_plan_bucket(uint32_t model)
@@ -212,7 +310,7 @@ zgx_plans_make(struct ZgxPlans *p, uint32_t model, uint32_t groups,
 		zgx_plans_unlink(p, b);
 		p->replaced++;
 		if (h->bytes < bytes) {
-			free(h);
+			zgx_plan_free(p, h);
 			h = NULL;
 		}
 	}
@@ -223,7 +321,7 @@ zgx_plans_make(struct ZgxPlans *p, uint32_t model, uint32_t groups,
 		const uint32_t o = zgx_plans_oldest(p, frame, 0);
 
 		if (o == ZGX_PLAN_BUCKETS) {
-			free(h);
+			zgx_plan_free(p, h);
 			return *why = ZGXR_CAP, p->refused[ZGXR_CAP]++,
 			       (struct ZgxPlanHead *)NULL;
 		}
@@ -234,7 +332,15 @@ zgx_plans_make(struct ZgxPlans *p, uint32_t model, uint32_t groups,
 		if (!h && e->bytes >= bytes)
 			h = e; /* (its block reused) */
 		else
-			free(e);
+			zgx_plan_free(p, e);
+	}
+	uint32_t have = bytes;
+
+	if (h) {
+		have = h->bytes;
+		p->reused++;
+	} else {
+		h = zgx_reserve_take(p, &have);
 	}
 	if (!h && !zgx_room_ok(bytes)) {
 		/*
@@ -249,13 +355,10 @@ zgx_plans_make(struct ZgxPlans *p, uint32_t model, uint32_t groups,
 		h = p->at[o];
 		zgx_plans_unlink(p, o);
 		p->recycled++;
-	}
-	uint32_t have = bytes;
-
-	if (h) {
 		have = h->bytes;
 		p->reused++;
-	} else {
+	}
+	if (!h) {
 		h = (struct ZgxPlanHead *)malloc(bytes);
 		if (!h)
 			return *why = ZGXR_HEAP, p->refused[ZGXR_HEAP]++,
@@ -281,7 +384,7 @@ static inline void zgx_plans_drop(struct ZgxPlans *p, struct ZgxPlanHead *h)
 
 	if (p->at && p->at[b] == h) {
 		zgx_plans_unlink(p, b);
-		free(h);
+		zgx_plan_free(p, h);
 	}
 }
 
@@ -299,7 +402,7 @@ static ZGX_COLD uint32_t zgx_plans_give(struct ZgxPlans *p, uint32_t frame)
 		if (h && (int32_t)(frame - ZGX_PLAN_IDLE - h->last) > 0) {
 			p->given_bytes += h->bytes;
 			zgx_plans_unlink(p, b);
-			free(h);
+			zgx_plan_free(p, h);
 			++n;
 		}
 	}
@@ -321,7 +424,7 @@ static ZGX_COLD uint32_t zgx_plans_clear(struct ZgxPlans *p)
 		if (h) {
 			p->cleared_bytes += h->bytes;
 			zgx_plans_unlink(p, b);
-			free(h);
+			zgx_plan_free(p, h);
 			++n;
 		}
 	}

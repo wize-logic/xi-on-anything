@@ -124,6 +124,11 @@ struct GxnCache *gxn_cache_new_lazy(uint32_t key_bytes, uint32_t value_bytes,
 				    uint32_t slots, uint32_t chunk,
 				    int (*room)(uint32_t bytes));
 /*
+ * Allocates every chunk a lazy cache can use now, without asking room, so no
+ * later add is refused. Returns 0 if the heap ran out (the rest stay lazy).
+ */
+int gxn_cache_fill(struct GxnCache *c);
+/*
  * the bytes the next add would allocate (0: it fits what the cache holds;
  * always 0 for gxn_cache_new's)
  */

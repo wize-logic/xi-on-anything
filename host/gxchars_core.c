@@ -880,6 +880,137 @@ void gxc_skin(const struct GxcMesh *m, const float *pal, uint32_t nb, int pass,
 		gxc_skin_scalar(m, pal, nb, pass, pos, nrm, box);
 }
 
+void gxc_skin_box(const struct GxcMesh *m, const float *pal, uint32_t nb,
+		  int pass, float box[6])
+{
+	const uint32_t sel = pass ? 2 : 0;
+	struct GxcBox bx;
+
+	gxc_box_init(&bx);
+	for (uint32_t v = 0; v < m->nr + m->nw; ++v) {
+		const uint32_t w = v < m->nr ? 0 : 1;
+		const float *s = w ? m->wgt + 14 * (v - m->nr) : m->rig + 6 * v;
+		const uint8_t *bo = m->bones + 4 * v;
+		float p[3] = { 0, 0, 0 };
+
+		/* a weighted vertex's two points, each with its own bone */
+		for (uint32_t k = 0; k <= w; ++k, s += 7) {
+			const uint32_t b = bo[sel + k];
+			const float *M = pal + 16 * (b < nb ? b : 0);
+			const float *sg =
+				SIGN[pass ? (m->axes[v] >> (2 * k)) & 3 : 0];
+			const float t = w ? s[3] : 1.0f;
+
+			for (int c = 0; c < 3; ++c)
+				p[c] += s[0] * sg[0] * M[c] +
+					s[1] * sg[1] * M[4 + c] +
+					s[2] * sg[2] * M[8 + c] + t * M[12 + c];
+		}
+		gxc_box_add(&bx, p[0], p[1], p[2]);
+	}
+	gxc_box_store(&bx, box);
+}
+
+/* grows bone b's box of a pass by a point in the bone's space */
+static void bone_grow(struct GxcBox by[256], uint8_t used[256], uint32_t b,
+		      const float p[3])
+{
+	if (!used[b]) {
+		used[b] = 1;
+		gxc_box_init(&by[b]);
+	}
+	gxc_box_add(&by[b], p[0], p[1], p[2]);
+}
+
+struct GxcBoneBoxes *gxc_bone_boxes(const struct GxcMesh *m, int mirror)
+{
+	const uint32_t passes = 1u + (mirror != 0);
+	struct GxcBox *by = (struct GxcBox *)malloc(512 * sizeof(*by));
+	uint8_t used[2][256];
+	struct GxcBoneBoxes *bb = NULL;
+	uint32_t n = 0;
+
+	memset(used, 0, sizeof(used));
+	for (uint32_t v = 0; by && v < (m->nr + m->nw) * passes; ++v) {
+		const uint32_t pass = v >= m->nr + m->nw,
+			       i = v - pass * (m->nr + m->nw), w = i >= m->nr;
+		const float *s = w ? m->wgt + 14 * (i - m->nr) : m->rig + 6 * i;
+		const float wa = w ? s[3] : 1.0f, wb = w ? s[10] : 0.0f;
+
+		/* shares of one keep the vertex between its two points */
+		if (wa < 0.0f || wb < 0.0f || fabsf(wa + wb - 1.0f) > 1e-3f)
+			goto out;
+		for (uint32_t k = 0; k <= w; ++k, s += 7) {
+			const float t = k ? wb : wa;
+			const float *sg =
+				SIGN[pass ? (m->axes[i] >> (2 * k)) & 3 : 0];
+			float p[3];
+
+			/* a point of no weight, given as its product */
+			if (t < 1e-4f) {
+				if (fabsf(s[0]) + fabsf(s[1]) + fabsf(s[2]) >
+				    1e-6f)
+					goto out;
+				continue;
+			}
+			for (int c = 0; c < 3; ++c)
+				p[c] = s[c] * sg[c] / t;
+			bone_grow(by + 256 * pass, used[pass],
+				  m->bones[4 * i + 2 * pass + k], p);
+		}
+	}
+	for (uint32_t b = 0; b < 512; ++b)
+		n += used[b >> 8][b & 255];
+	if (by)
+		bb = (struct GxcBoneBoxes *)calloc(
+			1, sizeof(*bb) + n * sizeof(bb->b[0]));
+	n = 0;
+	for (uint32_t b = 0; bb && b < 512; ++b) {
+		float box[6];
+
+		if (!used[b >> 8][b & 255])
+			continue;
+		gxc_box_store(&by[b], box);
+		for (int c = 0; c < 3; ++c) {
+			bb->b[n].mid[c] = (box[c] + box[3 + c]) * 0.5f;
+			bb->b[n].half[c] = (box[3 + c] - box[c]) * 0.5f;
+		}
+		bb->b[n].bone = (uint8_t)b;
+		++bb->n[b >> 8];
+		++n;
+	}
+out:
+	free(by);
+	return bb;
+}
+
+void gxc_bone_box(const struct GxcBoneBoxes *bb, const float *pal, uint32_t nb,
+		  int pass, float box[6])
+{
+	const struct GxcBoneBox *b = bb->b + (pass ? bb->n[0] : 0);
+
+	for (int c = 0; c < 3; ++c)
+		box[c] = 3.0e38f, box[3 + c] = -3.0e38f;
+	for (uint32_t i = 0; i < bb->n[pass != 0]; ++i, ++b) {
+		const float *M = pal + 16 * (b->bone < nb ? b->bone : 0);
+
+		for (int c = 0; c < 3; ++c) {
+			const float mid = b->mid[0] * M[c] +
+					  b->mid[1] * M[4 + c] +
+					  b->mid[2] * M[8 + c] + M[12 + c];
+			/* a little more, for the sums' last bits */
+			const float half = (b->half[0] * fabsf(M[c]) +
+					    b->half[1] * fabsf(M[4 + c]) +
+					    b->half[2] * fabsf(M[8 + c])) *
+						   1.0001f +
+					   1e-4f;
+
+			box[c] = fminf(box[c], mid - half);
+			box[3 + c] = fmaxf(box[3 + c], mid + half);
+		}
+	}
+}
+
 void **gxc_group(struct GxcMesh *m, uint32_t first, uint32_t count,
 		 uint32_t prim)
 {
@@ -1163,6 +1294,7 @@ void gxc_prog_free(struct GxcProg *p, void (*release)(void *list))
 				free(p->segs[i].cpkt);
 		}
 	}
+	free(p->plan);
 	free(p->steps);
 	free(p->idx);
 	free(p->segs);
@@ -2336,6 +2468,8 @@ struct GxcPalRest *gxc_pal_rest_make(const float *rest, uint32_t n)
 	r->m = (float *)malloc((size_t)n * 64);
 	r->inv = (float *)calloc(n, 64);
 	r->ok = (uint8_t *)calloc(n, 1);
+	if (gxc_pal_fast)
+		r->t = (float *)malloc((size_t)n * 48);
 	if (!r->m || !r->inv || !r->ok)
 		return gxc_pal_rest_free(r), NULL;
 	memcpy(r->m, rest, (size_t)n * 64);
@@ -2367,6 +2501,10 @@ struct GxcPalRest *gxc_pal_rest_make(const float *rest, uint32_t n)
 					       (double)R[14] * I[6 + col]);
 		r->ok[i] = 1;
 	}
+	for (uint32_t i = 0; r->t && i < n; ++i)
+		for (int k = 0; k < 12; ++k)
+			r->t[12 * i + k] =
+				r->inv[16 * i + 4 * (k & 3) + (k >> 2)];
 	return r;
 }
 
@@ -2376,6 +2514,7 @@ void gxc_pal_rest_free(struct GxcPalRest *r)
 		free(r->m);
 		free(r->inv);
 		free(r->ok);
+		free(r->t);
 		free(r);
 	}
 }
@@ -2537,9 +2676,12 @@ static void pal_emit_seg(struct PalBuf *ob, struct GxcPalSeg *st,
 			 struct PalScratch *sc)
 {
 	/*
-	 * (GXC_PAL_SHAPE_*: lit, unlit with coordinate 0, the position alone)
+	 * (GXC_PAL_SHAPE_*: lit, unlit with coordinate 0, the position alone,
+	 * the coordinate from the normal)
 	 */
-	const int lit = shape == 0, tex = shape != 2;
+	const int lit = shape == GXC_PAL_SHAPE_LIT,
+		  env = shape == GXC_PAL_SHAPE_ENV,
+		  tex = lit || shape == GXC_PAL_SHAPE_UNLIT;
 	uint32_t nu = 0;
 
 	for (uint32_t i = i0; i < i1;) {
@@ -2679,6 +2821,11 @@ static void pal_emit_seg(struct PalBuf *ob, struct GxcPalSeg *st,
 					pb_u32(ob,
 					       miss[j] << 16 | 8u << 12 |
 						       (0x400u + 9u * pick));
+			/* LOAD_INDX_C (0x30): 8 words to GX_TEXMTX0 + 3 k */
+			if (env)
+				pb_u8(ob, 0x30),
+					pb_u32(ob, miss[j] << 16 | 7u << 12 |
+							   (120u + 12u * pick));
 			++loads;
 		}
 		for (uint32_t j = 0; j < nr; ++j)
@@ -2705,8 +2852,10 @@ static void pal_emit_seg(struct PalBuf *ob, struct GxcPalSeg *st,
 					if (reg[r] == T->sl[c])
 						rg = r;
 				pb_u8(ob, 3u * rg);
+				if (env)
+					pb_u8(ob, 30u + 3u * rg);
 				pb_u16(ob, T->src[c]);
-				if (lit)
+				if (lit || env)
 					pb_u16(ob, T->src[c]);
 				if (tex)
 					pb_u16(ob, T->ix[c]);
@@ -2862,13 +3011,15 @@ void gxc_pal_free(struct GxcPal *p)
 	if (!p)
 		return;
 	for (uint32_t s = 0; s < p->nsegs && p->seg; ++s)
-		gxc_free32(p->seg[s].list[0]), gxc_free32(p->seg[s].list[1]),
-			gxc_free32(p->seg[s].list[2]);
+		for (int k = 0; k < GXC_PAL_SHAPES; ++k)
+			gxc_free32(p->seg[s].list[k]);
 	gxc_free32(p->pos);
 	gxc_free32(p->nrm);
 	free(p->slot);
 	free(p->vslot);
 	free(p->seg);
+	free(p->term);
+	free(p->sref);
 	free(p);
 }
 
@@ -2888,6 +3039,47 @@ int gxc_pal_add_shape(struct GxcPal *p, const struct GxcMesh *m,
 			return 1; /* (made) */
 	return pal_make_lists(p, m, g, shape);
 }
+
+uint32_t gxc_pal_drop_shape(struct GxcPal *p, int shape)
+{
+	uint32_t bytes = 0;
+
+	for (uint32_t s = 0; s < p->nsegs; ++s) {
+		struct GxcPalSeg *sg = &p->seg[s];
+
+		if (!sg->list[shape])
+			continue;
+		bytes += sg->bytes[shape];
+		gxc_free32(sg->list[shape]);
+		sg->list[shape] = NULL;
+		sg->bytes[shape] = 0;
+	}
+	p->bytes -= bytes;
+	return bytes;
+}
+
+void gxc_pal_env(float *restrict o, const float *restrict b, uint32_t slots,
+		 const float tg[2][4])
+{
+	for (; slots; --slots, o += 8, b += 24) {
+		const float *n = b + 12;
+		/* (a joint's axes are of one length) */
+		const float d = n[0] * n[0] + n[3] * n[3] + n[6] * n[6];
+		const float k = d > 0.0f ? 1.0f / sqrtf(d) : 0.0f;
+
+		for (int r = 0; r < 2; ++r) {
+			const float x = tg[r][0] * k, y = tg[r][1] * k,
+				    z = tg[r][2] * k;
+
+			o[4 * r] = x * n[0] + y * n[3] + z * n[6];
+			o[4 * r + 1] = x * n[1] + y * n[4] + z * n[7];
+			o[4 * r + 2] = x * n[2] + y * n[5] + z * n[8];
+			o[4 * r + 3] = tg[r][3];
+		}
+	}
+}
+
+static int pose_terms_make(struct GxcPal *p);
 
 int gxc_pal_build(const struct GxcMesh *m, const struct GxcProg *g,
 		  const struct GxcPalRest *rest, int mirror, float gap_limit,
@@ -3044,6 +3236,9 @@ int gxc_pal_build(const struct GxcMesh *m, const struct GxcProg *g,
 	if (!pal_make_lists(p, m, g, GXC_PAL_SHAPE_LIT) ||
 	    (want_unlit && !pal_make_lists(p, m, g, GXC_PAL_SHAPE_UNLIT)))
 		return gxc_pal_free(p), GXC_PAL_MEMORY;
+	/* (without them the mesh is composed the other way) */
+	if (gxc_pal_fast)
+		pose_terms_make(p);
 	*out = p;
 	return GXC_PAL_OK;
 }
@@ -3350,10 +3545,18 @@ static struct {
 	float P[12], N[9];
 } g_pal_ctx;
 
+#include "gxchars_pose.h"
+
 void gxc_pal_compose_ctx(const struct GxcPal *p, const float *pm, uint32_t nb,
 			 const float P[12], const float N[9], int half,
 			 float *out, uint32_t gen, const float *first)
 {
+	if (gxc_pal_fast && p->term) {
+		pose_compose(p, pm, nb, P, N, half, out, gen, first);
+		return;
+	}
+	/* its bones' rows are written over */
+	g_pose.gen = 0;
 	const int same = gen && gen == g_pal_ctx.gen && nb == g_pal_ctx.nb &&
 			 p->rest == g_pal_ctx.rest &&
 			 !memcmp(P, g_pal_ctx.P, sizeof(g_pal_ctx.P)) &&
@@ -3440,7 +3643,8 @@ int gxc_pal_eval_shape(const struct GxcPal *p, uint32_t seg, int shape,
 	    !p->seg[seg].list[shape])
 		return 1;
 	const int lit = shape == GXC_PAL_SHAPE_LIT,
-		  tex = shape != GXC_PAL_SHAPE_POS;
+		  env = shape == GXC_PAL_SHAPE_ENV,
+		  tex = lit || shape == GXC_PAL_SHAPE_UNLIT;
 	const uint8_t *b = p->seg[seg].list[shape];
 	const uint32_t n = p->seg[seg].bytes[shape];
 	float rpos[GXC_G1B_REGS][12], rnrm[GXC_G1B_REGS][9];
@@ -3448,13 +3652,26 @@ int gxc_pal_eval_shape(const struct GxcPal *p, uint32_t seg, int shape,
 
 	for (uint32_t r = 0; r < GXC_G1B_REGS; ++r)
 		rsp[r] = rsn[r] = ~0u;
-	const uint32_t vsz = lit ? 7u : tex ? 5u : 3u;
+	const uint32_t vsz = lit ? 7u : env ? 6u : tex ? 5u : 3u;
 
 	for (uint32_t at = 0; at < n;) {
 		const uint32_t op = b[at];
 
 		if (op == 0) {
 			++at;
+			continue;
+		}
+		if (env && op == 0x30) {
+			/* the joint of the matrix loaded just before */
+			const uint32_t w = at + 5 <= n ? be32at(b + at + 1) : 0;
+			const uint32_t r = ((w & 0xfffu) - 120u) / 12u;
+
+			if ((w >> 12 & 15u) != 7u || (w & 0xfffu) < 120u ||
+			    (w & 0xfffu) % 12u || r >= GXC_G1B_REGS ||
+			    rsp[r] != w >> 16)
+				return 0;
+			rsn[r] = w >> 16;
+			at += 5;
 			continue;
 		}
 		if (op == 0x20 || op == 0x28) {
@@ -3502,7 +3719,8 @@ int gxc_pal_eval_shape(const struct GxcPal *p, uint32_t seg, int shape,
 			 * (the position-only shape has no coordinate index: its
 			 * triangles are told by their source vertices)
 			 */
-			const uint32_t pn = b[at], pi = be16at(b + at + 1),
+			const uint32_t pn = b[at],
+				       pi = be16at(b + at + 1 + env),
 				       ti = tex ? be16at(b + at +
 							 (lit ? 5 : 3)) :
 						  pi;
@@ -3511,6 +3729,10 @@ int gxc_pal_eval_shape(const struct GxcPal *p, uint32_t seg, int shape,
 			const uint32_t rg = pn / 3u;
 
 			if (rsp[rg] == ~0u)
+				return 0;
+			if (env &&
+			    (b[at + 1] != 30u + pn || rsn[rg] != rsp[rg] ||
+			     be16at(b + at + 4) != pi))
 				return 0;
 			float X[3], Nn[3];
 			const float *M = rpos[rg];
@@ -3853,7 +4075,7 @@ static void pal_dry_tris(const struct GxcMesh *m, const struct GxcProg *g,
 		return;
 	const uint32_t nd = gxc_prog_seg_tris(m, g, s, td, nt);
 
-	if (shape == GXC_PAL_SHAPE_POS)
+	if (shape == GXC_PAL_SHAPE_POS || shape == GXC_PAL_SHAPE_ENV)
 		pal_dry_source_ids(m, nv, td, nd < nt ? nd : nt);
 	if (nd != nt || memcmp(td, tb, (size_t)nt * sizeof(*td))) {
 		++acc->tris_diff;
@@ -3945,9 +4167,9 @@ int gxc_pal_dry_blocks(const struct GxcMesh *m, const struct GxcProg *g,
 			"%u vertices' slot recipes do not match their bones and weights",
 			bad_recipes);
 	const int halves = 1 + p->mirror;
-	static const char *const SHAPE_NAME[GXC_PAL_SHAPES] = {
-		"lit", "unlit", "position-only"
-	};
+	static const char *const SHAPE_NAME[GXC_PAL_SHAPES] = { "lit", "unlit",
+								"position-only",
+								"shine" };
 	for (int h = 0; h < halves; ++h) {
 		float box[6];
 

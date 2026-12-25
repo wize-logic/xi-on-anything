@@ -64,6 +64,9 @@ static int g_paired_matrix;
 #include "build.h" /* FFXI_BUILD: the draw kinds' ranges are one build's */
 #endif
 #include "d3d8_cmd.h" /* the D3D calls recorded for a worker thread (FFXI_D3D_WORKER), or run at once */
+#if defined(FFXI_WII)
+#include "d3d8_slow.h"
+#endif
 
 /* --- the worker's side (d3d8_cmd.h) -------------------------------------------------------------------------- */
 /* the records */
@@ -481,6 +484,10 @@ typedef struct Obj {
 	GfxTex *gpu; /* textures, render targets, depth surfaces */
 	GfxBuf *gbuf; /* static vertex and index buffers: the GPU's copy */
 	uint8_t gbuf_dirty; /* ... which a lock that writes makes stale */
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	uint8_t unsettled; /* times a settled buffer was written again */
+	uint32_t write_frame; /* its last lock that writes */
+#endif
 	uint32_t serial; /* vertex and index buffers: new at creation and at every lock that writes (range_cached) */
 	uint8_t face, level; /* surfaces of a texture: where in it */
 	uint8_t dirty; /* surfaces of a texture: guest memory is newer than the GPU's copy */
@@ -605,8 +612,15 @@ static int ws_on(void)
 	return g_ws.on;
 }
 
+static uint32_t g_presents; /* the frames shown */
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+static uint8_t g_effect_draw; /* d3d8_host_effect */
+static uint64_t g_kept_key; /* the effect draw's state (d3d8_fxkeep.h) */
+#endif
+
 static void ws_frame(void)
 {
+	g_presents++;
 	if (!ws_on())
 		return;
 	g_ws.frame++, g_ws.frames++;
@@ -700,8 +714,14 @@ static void ws_frame(void)
 
 /* The objects, in pages that never move (a d3d8 worker thread may hold an Obj* while the game's thread makes
  * more): object i is OBJ_AT(i). */
+#ifdef FFXI_WII
+/* pages small enough for the memory kept back for small requests */
+#define OBJ_PAGE 64u
+#define OBJ_PAGES 2048u
+#else
 #define OBJ_PAGE 1024u
 #define OBJ_PAGES 256u
+#endif
 static Obj *g_obj_pages[OBJ_PAGES];
 #define OBJ_AT(i) (&g_obj_pages[(i) / OBJ_PAGE][(i) % OBJ_PAGE])
 static uint32_t g_nobjs, g_free_hint = 1;
@@ -801,10 +821,17 @@ static uint32_t obj_new(int kind)
 			abort();
 		}
 		/* the page of the next one or two (index 0 and the first object, at the start) */
-		for (uint32_t k = g_nobjs; k <= g_nobjs + 1; ++k)
-			if (!g_obj_pages[k / OBJ_PAGE])
-				g_obj_pages[k / OBJ_PAGE] =
-					(Obj *)calloc(OBJ_PAGE, sizeof(Obj));
+		for (uint32_t k = g_nobjs; k <= g_nobjs + 1; ++k) {
+			Obj **page = &g_obj_pages[k / OBJ_PAGE];
+
+			if (!*page)
+				*page = (Obj *)calloc(OBJ_PAGE, sizeof(Obj));
+			if (!*page) {
+				rt_log("[recomp] d3d8: no memory for object %u\n",
+				       k);
+				abort();
+			}
+		}
 		if (!g_nobjs) {
 			/* index 0 is never an object */
 			OBJ_AT(0)->kind = O_FREE;
@@ -861,6 +888,8 @@ static uint32_t g_zseg;
  * forgetting them)
  */
 static uint32_t g_zseg_mut;
+/* the g_zseg a character hit's checks hold for (d3d8_wii_host.inc g_ch) */
+static uint32_t g_ch_seg;
 static inline void zseg_forget(void)
 {
 	g_zseg++;
@@ -2400,6 +2429,23 @@ int d3d8_lightcache_dry_get(void)
 	lc_enabled();
 	return g_lightcache_dry;
 }
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+void d3d8_copies(uint32_t kb[3], uint32_t n[3])
+{
+	for (int k = 0; k < 3; ++k)
+		kb[k] = n[k] = 0;
+	for (uint32_t i = 1; i < g_nobjs; ++i) {
+		const Obj *o = OBJ_AT(i);
+		int k = o->kind == O_VB ? 0 : o->kind == O_IB ? 1 : 2;
+
+		if (o->kind == O_FREE || !o->mem)
+			continue;
+		kb[k] += (o->size + 1023u) >> 10;
+		n[k]++;
+	}
+}
+#endif
+
 void d3d8_lightcache_stats(uint64_t out[3])
 {
 	out[0] = g_lc_stats.lights, out[1] = g_lc_stats.hits,
@@ -3901,6 +3947,10 @@ static void IDirect3DDevice8_Present(Guest *g)
 	zp_present();
 	cq_present();
 #endif
+#if defined(FFXI_WII)
+	if (slow_on())
+		slow_frame();
+#endif
 	if (g_present_hook)
 		g_present_hook();
 	Obj *bb = obj(g_dev.backbuffer);
@@ -4730,8 +4780,40 @@ static void static_buffer_init(Obj *b)
 	}
 }
 
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+enum { SETTLE_FRAMES = 4, SETTLE_TRIES = 3 };
+
+/*
+ * The effects' meshes are in buffers declared dynamic, but written once. Left
+ * alone for a few frames such a buffer is as a static one, until it is written
+ * again.
+ */
+static void settle_buffer(Obj *b)
+{
+	if (b->gbuf || !b->size || b->unsettled >= SETTLE_TRIES ||
+	    g_presents - b->write_frame < SETTLE_FRAMES)
+		return;
+	b->gbuf = gfx_buf_create(b->size);
+	b->gbuf_dirty = 1;
+}
+
+static void unsettle_buffer(Obj *b)
+{
+	b->write_frame = g_presents;
+	if (!b->gbuf || !(b->usage & USAGE_DYNAMIC))
+		return;
+	gfx_buf_destroy(b->gbuf);
+	b->gbuf = NULL;
+	b->unsettled++;
+}
+#endif
+
 static GfxBuf *static_buffer(Obj *b)
 {
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	if (b->usage & USAGE_DYNAMIC)
+		settle_buffer(b);
+#endif
 	if (!b->gbuf || !b->mem)
 		return NULL;
 	if (b->gbuf_dirty) {
@@ -7047,11 +7129,21 @@ static int button_body(uint32_t prim, uint32_t count, uint32_t data,
 static void (*g_dp_trace)(uint32_t prim, uint32_t start, uint32_t count,
 			  int site); /* d3d8_set_dp_trace */
 static uint32_t g_dp_trace_range[2];
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+static int town_draw(uint32_t prim, uint32_t start, uint32_t count);
+static void town_draw_end(void);
+#endif
 static void IDirect3DDevice8_DrawPrimitive(Guest *g)
 {
 	if (g_ui_trace)
 		g_ui_trace(D3D8_UIT_OTHER, 0, 0, 0, 0);
 	dis_before_draw();
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	if (!g_dp_trace && town_draw(ARG(1), ARG(2), ARG(3))) {
+		water_flush();
+		RET(D3D_OK, 4);
+	}
+#endif
 	g_cap_esp = g->esp;
 	world_draw_begin(g);
 	if (g_dp_trace) {
@@ -7067,6 +7159,9 @@ static void IDirect3DDevice8_DrawPrimitive(Guest *g)
 	else
 		draw(ARG(1), ARG(3), ARG(2), 0, 0, 0, 0),
 			water_flush(); /* a held ripple layer over this one */
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	town_draw_end();
+#endif
 	g_draw_zone = 0;
 	RET(D3D_OK, 4);
 }
@@ -8208,8 +8303,13 @@ static void water_lift(GfxDraw *d, const State *s)
 static int g_chars_scope;
 void d3d8_chars_scope(int enter)
 {
+	/* a zone gate's input written; the characters' gates do not read it */
+	const int held = g_ch_seg == g_zseg;
+
 	if (!(g_zseg_mut & 4u))
-		zseg_forget(); /* (a gate's input written) */
+		zseg_forget();
+	if (held)
+		g_ch_seg = g_zseg;
 	g_chars_scope += enter ? 1 : (g_chars_scope > 0 ? -1 : 0);
 }
 
@@ -10020,6 +10120,10 @@ static void edge_note_draw(const GfxDraw *d)
 		t->edge0 = 0;
 }
 
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+#include "d3d8_fxkeep.h"
+#endif
+
 /*
  * A draw: from `start` (non-indexed), through guest indices, or from ...UP
  * memory. An interface quad may join the pending FFXI_UI_BATCH batch (ub_join)
@@ -10077,8 +10181,12 @@ static void draw(uint32_t prim, uint32_t count, uint32_t start,
 	} else {
 		UI_FLUSH(D3D8_UB_DRAW);
 		PB_FLUSH();
-		draw_packet(prim, count, start, indices, index_size, up_data,
-			    up_stride, n);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+		if (!g_effect_draw || indices || up_data ||
+		    !kept_draw(prim, count, start))
+#endif
+			draw_packet(prim, count, start, indices, index_size,
+				    up_data, up_stride, n);
 	}
 	if (gfx_profiling)
 		gfx_prof_front(gfx_now_ns() - t0);
@@ -10572,9 +10680,9 @@ static void probe_draw_log(uint32_t prim, uint32_t n)
 	}
 }
 
-static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
-			uint32_t indices, uint32_t index_size, uint32_t up_data,
-			uint32_t up_stride, uint32_t n)
+static void draw_packet_now(uint32_t prim, uint32_t count, uint32_t start,
+			    uint32_t indices, uint32_t index_size,
+			    uint32_t up_data, uint32_t up_stride, uint32_t n)
 {
 	if (d3d8_probe_draws > 0 && !d3dw_on_worker())
 		--d3d8_probe_draws, probe_draw_log(prim, count);
@@ -10598,6 +10706,10 @@ static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
 	if (gpu_sites())
 		d->site = draw_site();
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	d->effect = g_effect_draw;
+	d->kept = g_effect_draw ? g_kept_key : 0;
+#endif
 	if (g_drawkinds)
 		d->kind = drawkind_of_stack(g_cap_esp);
 #endif
@@ -10879,7 +10991,65 @@ static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
 		cap_dump_target(g_cap_n - 1);
 }
 
+static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
+			uint32_t indices, uint32_t index_size, uint32_t up_data,
+			uint32_t up_stride, uint32_t n)
+{
+#if defined(FFXI_WII)
+	if (slow_on()) {
+		const uint64_t site = draw_site(), t0 = rt_monotonic_ns();
+
+		draw_packet_now(prim, count, start, indices, index_size,
+				up_data, up_stride, n);
+		slow_note(site, n, rt_monotonic_ns() - t0);
+		return;
+	}
+#endif
+	draw_packet_now(prim, count, start, indices, index_size, up_data,
+			up_stride, n);
+}
+
 #include "d3d8_wii_host.inc"
+
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+/*
+ * A piece of the town the game draws itself, not through DrawBGModel: the doors
+ * and moving parts (f_101824d0) and the models the effects lay over the town
+ * (f_10181e90). They are drawn from the town's buffers, so the town's records
+ * serve them. FFXI_GX_TOWNDRAWS=0: the general path. 0: not drawn.
+ */
+static int town_draw(uint32_t prim, uint32_t start, uint32_t count)
+{
+	static int on = -1;
+	const uint32_t vb = g_dev.cur.stream[0];
+	struct ZpModel *m;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_GX_TOWNDRAWS");
+
+		on = !e || !*e || atoi(e) > 0;
+	}
+	if (!on || start || !vb || g_dev.cur.vs != 0x152u ||
+	    g_dev.cur.stride[0] != 36 || !d3d8_zone4_ways_on())
+		return 0;
+	/* the records are found by the map's models: here each buffer is one */
+	m = d3d8_zone4_model_find(vb, 1, 1);
+	if (!m)
+		m = d3d8_zone4_model_make(vb, 1, 1, 1, 0);
+	if (!m)
+		return 0;
+	return d3d8_host_zone4_way(prim, count, m, 0);
+}
+
+/* the general path's draw after a miss has made the record by now */
+static void town_draw_end(void)
+{
+	if (g_z4h.dry_now)
+		z4h_dry_finish();
+	g_z4h.pend_valid = 0;
+	g_z4h.pre.valid = 0;
+}
+#endif
 /* --- resources: IDirect3DResource8, textures, buffers, surfaces ------------------------------------------ */
 static void Resource_GetDevice(Guest *g)
 {
@@ -11302,8 +11472,42 @@ static void lock_rect(Obj *s, uint32_t locked, uint32_t rect,
 	wr32(locked + 4, bits);
 }
 
+#ifdef XI_WII_GAME_TEST
+/*
+ * FFXI_UPLOAD_HASH=1: a line for each picture and shape the game writes, once
+ * for the same bytes. The game's memory is little-endian in every build, so a
+ * line only one of host64_native and host64_ppc has is a byte order mistake
+ * (tests/wii/upload_hash_diff.py).
+ */
+static void upload_note(char kind, uint32_t a, uint32_t b, uint32_t c,
+			uint32_t mem, uint32_t size)
+{
+	static uint32_t seen[1 << 16];
+	static int on = -1;
+	const uint8_t *p = GUEST_PTR(mem);
+	uint32_t h = 2166136261u, i;
+
+	if (on < 0)
+		on = getenv("FFXI_UPLOAD_HASH") != NULL;
+	if (!on || !mem || !size)
+		return;
+	for (i = 0; i < size; i++)
+		h = (h ^ p[i]) * 16777619u;
+	h |= !h;
+	for (i = h & 0xffffu; seen[i] && seen[i] != h; i = (i + 1) & 0xffffu)
+		;
+	if (seen[i])
+		return;
+	seen[i] = h;
+	rt_log("[upload] %c %u %u %08x %u %08x\n", kind, a, b, c, size, h);
+}
+#endif
+
 static void unlock_rect(Obj *s)
 {
+#ifdef XI_WII_GAME_TEST
+	upload_note('T', s->width, s->height, s->format, s->mem, s->size);
+#endif
 	UI_FLUSH(D3D8_UB_LOCK);
 	PB_FLUSH();
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -11486,6 +11690,10 @@ static void Buffer_Lock(Guest *g)
 	Obj *b = obj(ARG(0));
 	if (!b || ARG(1) > b->size)
 		RET(D3DERR_INVALIDCALL, 5);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	if (!(ARG(4) & LOCK_READONLY))
+		unsettle_buffer(b);
+#endif
 	g_ws.buf_locks++;
 	if (b->drawn == g_ws.frame)
 		g_ws.buf_locks_drawn++;
@@ -11557,6 +11765,11 @@ static void buf_data(const WBufData *w)
 static void Buffer_Unlock(Guest *g)
 {
 	Obj *b = obj(ARG(0));
+#ifdef XI_WII_GAME_TEST
+	if (b && !(b->usage & USAGE_DYNAMIC))
+		upload_note(b->kind == O_VB ? 'V' : 'I', b->size, b->fvf, 0,
+			    b->mem, b->size);
+#endif
 	if (b && b->lk_depth)
 		b->lk_depth--;
 	if (b && g_w.threaded && !b->lk_depth && b->lk_write && b->lk_n &&

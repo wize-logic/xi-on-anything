@@ -296,6 +296,25 @@ void *gxn_cache_add(struct GxnCache *c, const void *key, int *emptied)
 	return v;
 }
 
+int gxn_cache_fill(struct GxnCache *c)
+{
+	if (!c || c->values)
+		return c != NULL;
+	/* an add empties the cache at 3/4 of its slots */
+	const uint32_t n = (c->slots * 3u / 4u + c->chunk - 1u) / c->chunk,
+		       bytes = c->chunk * c->value_bytes;
+
+	for (uint32_t i = 0; i < n; ++i) {
+		if (c->chunks[i])
+			continue;
+		c->chunks[i] = (uint8_t *)malloc(bytes);
+		if (!c->chunks[i])
+			return 0;
+		c->held += bytes;
+	}
+	return 1;
+}
+
 uint32_t gxn_cache_bytes(const struct GxnCache *c, uint32_t *chunks,
 			 uint64_t *refused)
 {

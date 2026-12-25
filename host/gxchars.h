@@ -63,6 +63,13 @@ int gxchars_stage_get(void);
  * FFXI_GX_CHARS_SIL=1 sets it at the start).
  */
 int gxchars_sil_set(int on);
+/*
+ * A character's shape drawn once, just before its shadow is laid on the ground
+ * (host/gxchars_shape.h): asked for by the ground's side, drawn now, counted.
+ */
+void gxchars_shapes_arm(int on);
+void gxchars_shapes_draw(void);
+void gxchars_shapes_stats(uint32_t out[4]);
 int gxchars_sil_get(void);
 /*
  * the game's heap block [lo, hi) freed (host64.c's heap_free hook): the meshes

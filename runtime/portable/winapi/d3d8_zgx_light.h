@@ -1,6 +1,7 @@
 /* Light cache keys for GX. */
 #pragma once
 
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -49,3 +50,31 @@ static inline void cq_sun_key(GfxLight *key, const GfxLight *light)
 	}
 }
 #endif
+
+/*
+ * Whether a lamp at `at` that stops at `range` touches a piece: its box, lo
+ * then hi, in the world the row-vector matrix gives it. Direct3D adds nothing
+ * past the range, so a lamp that does not touch it is left out of its light.
+ */
+static inline int zgx_light_reaches(const float at[3], float range,
+				    const float world[16], const float box[6])
+{
+	float d2 = 0.0f;
+
+	for (int c = 0; c < 3; c++) {
+		float mid = world[12 + c], half = 0.0f, d;
+
+		for (int r = 0; r < 3; r++) {
+			const float m = world[4 * r + c];
+
+			mid += m * 0.5f * (box[r] + box[3 + r]);
+			half += fabsf(m) * 0.5f * (box[3 + r] - box[r]);
+		}
+		d = fabsf(at[c] - mid) - half;
+		if (d > 0.0f)
+			d2 += d * d;
+	}
+	range = range * 1.001f + 0.01f;
+	/* (not a number: it reaches) */
+	return !(d2 > range * range);
+}

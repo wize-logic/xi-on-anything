@@ -1499,10 +1499,10 @@ void frame_motion(float pos[3], float cam[6])
 		 c = game ? rd32(game + 0x50) : 0;
 	memset(pos, 0, 3 * sizeof(*pos));
 	memset(cam, 0, 6 * sizeof(*cam));
-	if (e)
-		xi_game_rd(e + 4, pos, 3 * sizeof(*pos));
-	if (c)
-		xi_game_rd(c + 0x44, cam, 6 * sizeof(*cam));
+	for (uint32_t i = 0; e && i < 3; ++i)
+		pos[i] = rdf32(e + 4 + 4 * i);
+	for (uint32_t i = 0; c && i < 6; ++i)
+		cam[i] = rdf32(c + 0x44 + 4 * i);
 }
 
 /*

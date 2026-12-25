@@ -34,9 +34,10 @@
  * again in the next batch. The pack holds at most FFXI_TEXCACHE_MB (1024)
  * megabytes. A batch that would pass that starts the pack over.
  *
- * FFXI_TEXCACHE=0 runs D3DX alone. FFXI_TEXCACHE=check also runs D3DX on
- * every hit and logs each difference from the pack. Each burst logs its
- * hits, misses and time.
+ * FFXI_TEXCACHE=0 runs D3DX alone, the default on the Wii, where a burst of
+ * loads keeps 4 MB. FFXI_TEXCACHE=1 turns it on. FFXI_TEXCACHE=check also
+ * runs D3DX on every hit and logs each difference from the pack. Each burst
+ * logs its hits, misses and time.
  */
 #include "texcache.h"
 
@@ -710,7 +711,12 @@ static void texcache_end(void)
 void texcache_setup(const char *data_dir)
 {
 	const char *s = getenv("FFXI_TEXCACHE");
-	int mode = !s ? 1 : !strcmp(s, "check") ? 2 : strcmp(s, "0") != 0;
+#ifdef FFXI_WII
+	const int usual = 0;
+#else
+	const int usual = 1;
+#endif
+	int mode = !s ? usual : !strcmp(s, "check") ? 2 : strcmp(s, "0") != 0;
 #if HAVE_TEXCACHE
 	if (!mode)
 		return;

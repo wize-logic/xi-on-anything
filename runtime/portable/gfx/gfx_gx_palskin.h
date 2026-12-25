@@ -8,6 +8,7 @@
  */
 #pragma once
 #include <stdint.h>
+#include <math.h>
 #include <string.h>
 
 #include "gfx.h"
@@ -30,6 +31,8 @@ enum {
 	 * matrix (9) at +48
 	 */
 	PALSKIN_ENTRY_BYTES = 96,
+	PALSKIN_ENV = 3, /* the shape whose lists load texture matrices */
+	PALSKIN_ENV_BYTES = 32,
 	PALSKIN_NRM_AT = 12 /* (floats) */
 };
 
@@ -45,12 +48,58 @@ struct PalskinHook {
 };
 
 /*
+ * A point light made one light for the whole model: from the lamp's side, at
+ * its strength at the model's middle. The game does the same for an actor, from
+ * the actor's place (CalcLightMatrix), so this is for the lamps it leaves as
+ * they are. GX cannot take a lamp that is inside a model's box, and the
+ * Christmas trees are large enough to hold one. l is in camera space, wv the
+ * model's world-view, box the posed model's. The lamp is held off the middle
+ * by a quarter of the box's diagonal, so one inside does not burn it white.
+ */
+static void palskin_lamp(WlD3d8Light *l, const float wv[16], const float *box)
+{
+	float to[3], size = 0.0f, d2 = 0.0f;
+
+	for (int c = 0; c < 3; ++c) {
+		const float side = box[3 + c] - box[c];
+		float mid = wv[12 + c];
+
+		for (int k = 0; k < 3; ++k)
+			mid += (box[k] + box[3 + k]) * 0.5f * wv[4 * k + c];
+		to[c] = l->position[c] - mid;
+		d2 += to[c] * to[c];
+		size += side * side;
+	}
+	const float d = sqrtf(d2), at = fmaxf(d, sqrtf(size) * 0.25f);
+	const float den = l->attenuation0 + l->attenuation1 * at +
+			  l->attenuation2 * at * at;
+	/* past its range Direct3D gives nothing */
+	const float k = d > l->range ? 0.0f : den > 1.0f ? 1.0f / den : 1.0f;
+
+	for (int c = 0; c < 3; ++c) {
+		l->diffuse[c] *= k;
+		l->ambient[c] *= k;
+		l->specular[c] *= k;
+		/* the way the light goes, down for a lamp at the middle */
+		l->direction[c] = d > 1e-3f ? -to[c] / d : c == 1 ? -1.0f : 0;
+	}
+	l->type = 3u;
+}
+
+/* The draw's point lights given to the device by palskin_lamp. */
+struct PalskinRelight {
+	int (*call)(void *ctx, const float box[6]); /* 0: there are none */
+	void *ctx;
+};
+
+/*
  * Each half's list called with its palette block's matrix arrays. Clears
  * the halves drawn in *left; returns GFX_PAL_FELL_CALL on a refusal, else why.
  */
 static unsigned int palskin_calls(WlD3d8Device *dev, const void *data,
 				  uint32_t bytes, uint32_t prims, uint32_t refs,
-				  const float *b[2], unsigned int halves,
+				  const float *b[2], const float *t[2],
+				  unsigned int halves,
 				  const struct PalskinHook *hk,
 				  struct GfxPalStats *st, unsigned int *left,
 				  unsigned int why)
@@ -71,6 +120,9 @@ static unsigned int palskin_calls(WlD3d8Device *dev, const void *data,
 		if (!(h && (palskin_mutation & 8u)))
 			wl_gx_direct_matrix_arrays(bh, PALSKIN_ENTRY_BYTES, bn,
 						   PALSKIN_ENTRY_BYTES);
+		if (t[0])
+			wl_gx_direct_texture_matrix_array(t[h],
+							  PALSKIN_ENV_BYTES);
 		if (hk)
 			hk->call(hk->ctx, h, halves, 0);
 		if (!wl_d3d8_external_call(dev, &l))
@@ -90,20 +142,23 @@ static unsigned int palskin_calls(WlD3d8Device *dev, const void *data,
  * to draw. When a bit is set, *skinned 1: sk[0] (x's) and sk[1] (x->half's) are
  * x's group with today's arrays made by the mesh draw's skin (sk[0].half &sk[1]
  * when mirrored, pal NULL); 0: no arrays (not drawn, counted). point: a point
- * light among the draw's lights; have_decl: the device has a declaration for
- * the group; hk the caller's steps around the list calls (NULL none).
+ * light among the draw's lights, which needs x's box; have_decl: the device has
+ * a declaration for the group; hk the caller's steps around the list calls
+ * (NULL none); rl what to do about a point light the device cannot take (NULL
+ * nothing).
  */
 static unsigned int palskin_group(WlD3d8Device *dev, const struct GfxNative *x,
 				  int point, int have_decl,
 				  struct GfxNative sk[2], int *skinned,
-				  const struct PalskinHook *hk)
+				  const struct PalskinHook *hk,
+				  const struct PalskinRelight *rl)
 {
 	const struct GfxPalSkin *ps = x->pal;
 	struct GfxPalStats *st = ps->st;
 	const unsigned int halves = x->half ? 2u : 1u;
 	unsigned int left = (1u << halves) - 1u, why = GFX_PAL_FELL_COUNT;
 	*skinned = 0;
-	if (point)
+	if (point && !x->box)
 		why = GFX_PAL_FELL_POINT;
 	else if (!have_decl)
 		why = GFX_PAL_FELL_DECL;
@@ -119,9 +174,21 @@ static unsigned int palskin_group(WlD3d8Device *dev, const struct GfxNative *x,
 		e.position_stride = 12, e.normal_stride = 12,
 		e.texcoord_stride = 8;
 		e.palette = true;
+		e.from_normal = ps->env != NULL;
+		if (x->box) {
+			e.box_known = true;
+			memcpy(e.box_lo, x->box, 12);
+			memcpy(e.box_hi, x->box + 3, 12);
+		}
 		unsigned int w = 0;
+		bool begun = wl_d3d8_external_begin(dev, &e, &w);
 
-		if (!wl_d3d8_external_begin(dev, &e, &w)) {
+		if (!begun && w == WL_D3D8_EXT_LIGHT && point && rl &&
+		    rl->call(rl->ctx, x->box)) {
+			st->relit++;
+			begun = wl_d3d8_external_begin(dev, &e, &w);
+		}
+		if (!begun) {
 			if (w == WL_D3D8_EXT_NOTHING) {
 				st->nothing++;
 				return 0;
@@ -135,8 +202,10 @@ static unsigned int palskin_group(WlD3d8Device *dev, const struct GfxNative *x,
 						      (uint32_t)shape, &bytes,
 						      &prims, &refs) :
 					     NULL;
-			float P[3][4], N[3][3];
+			const int env = shape == PALSKIN_ENV;
+			float P[3][4], N[3][3], tg[2][4];
 			const float *b[2] = { NULL, NULL };
+			const float *t[2] = { NULL, NULL };
 
 			if (!data || !bytes)
 				why = GFX_PAL_FELL_LIST;
@@ -148,12 +217,16 @@ static unsigned int palskin_group(WlD3d8Device *dev, const struct GfxNative *x,
 					N[0][0] = N[1][1] = N[2][2] = 1.0f;
 				}
 				if (!ps->blocks(ps->owner, &P[0][0], &N[0][0],
-						shape == 0, b) ||
+						shape == 0 || env, b) ||
 				    !b[0] || (halves > 1 && !b[1]))
+					why = GFX_PAL_FELL_BLOCK;
+				else if (env &&
+					 (!wl_d3d8_external_env(dev, tg) ||
+					  !ps->env(ps->owner, b, tg, t)))
 					why = GFX_PAL_FELL_BLOCK;
 				else {
 					why = palskin_calls(dev, data, bytes,
-							    prims, refs, b,
+							    prims, refs, b, t,
 							    halves, hk, st,
 							    &left, why);
 				}
