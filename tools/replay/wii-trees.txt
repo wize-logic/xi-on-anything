@@ -1,0 +1,10 @@
+# The Starlight trees in Bastok on the Wii: five city visits, like
+# wii-walk.txt, with five trees by the player in all but the first. They are
+# the game's largest single meshes (ROM/128/82, 83 and 87, ROM/148/96). The
+# 4th visit is at night, by the lamps. The crowds are small so that the trees
+# are among the 15 nearest characters the Wii draws.
+scenes/markets-1.jsonl --label markets --group walk --length 60 --players 10 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl
+scenes/lighting-2.jsonl --label port-trees --group walk --length 60 --zone 236 --at 114.10,8.40,-22.94,126 --players 9 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl --npc 1001,765,111.08,8.4,-18.96 --npc 1002,1243,109.68,8.4,-20.61 --npc 1003,764,109.11,8.4,-22.69 --npc 1004,769,109.47,8.4,-24.83 --npc 1005,765,110.70,8.4,-26.61
+scenes/mines-1.jsonl --label mines-trees --group walk --length 60 --players 9 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl --npc 1001,765,35.79,0.0,-45.17 --npc 1002,1243,34.47,0.0,-46.89 --npc 1003,764,34.00,0.0,-49.00 --npc 1004,769,34.47,0.0,-51.11 --npc 1005,765,35.79,0.0,-52.83
+scenes/markets-1.jsonl --label night-trees --group walk --length 60 --hour 21 --players 9 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl --npc 1001,765,-205.73,1.93,-198.04 --npc 1002,1243,-204.01,1.93,-199.36 --npc 1003,764,-201.90,1.93,-199.83 --npc 1004,769,-199.79,1.93,-199.36 --npc 1005,765,-198.07,1.93,-198.04
+scenes/markets-1.jsonl --label crowd-trees --group walk --length 60 --players 60 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl --npc 1001,765,-203.82,1.93,-196.44 --npc 1002,1243,-202.96,1.93,-197.10 --npc 1003,764,-201.90,1.93,-197.33 --npc 1004,769,-200.84,1.93,-197.10 --npc 1005,765,-199.98,1.93,-196.44

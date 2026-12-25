@@ -178,6 +178,8 @@ What reshapes a scene, applied in this order whatever the order on the line:
 | `--mob-spells a,b --mob-spells-every S` | every mob casts these spells (names like `fire-iv`, `drain`, `bio-ii`, ids, or `all`) in turn at the next mob, one every S seconds, the mobs' turns spread so effects are always under way |
 | `--mob-name NAME` | every mob shows NAME (they move to the client's dynamic entities, which take their name from the packet) |
 | `--players N` | N geared characters in rings around the zone-in, looks copied from recorded NPCs (`--looks a.jsonl,b.jsonl`) |
+| `--players-along ROUTE` | with `--players`: in groups of five along a route made by `route.c`, not around the zone-in |
+| `--players-shift X,Z` | with `--players`: the middle of the rings, in yalms from the zone-in (a crowd behind a wall) |
 | `--echo` | with `--players`: they repeat what the character does to itself (`--echo-spread S` staggers them over S seconds; `--echo-spells a,b` or `all`: each casts these self spells, like `haste`, `regen-iii` or `enfire`, in place of the recorded ones, so they cast different spells at a time) |
 | `--hour H[:MM]` | the character arrives at this Vana'diel time: the zone-in's clock moves back to it (never forward, within a day, as `!perftime` does), and the client runs its clock, sun and sky from there. Any recording at any time of day |
 | `--npc i,model,x,y,z[,rot[,flags[,namevis[,prefix]]]]` | spawn one of the zone's own NPCs at entity index i, as its LandSandBoat `npc_list` row has it (model from the row's look, e.g. `0x0911`), a second in; repeat for more. Its name comes from the zone's list |

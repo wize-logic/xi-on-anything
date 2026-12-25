@@ -48,6 +48,7 @@ Scene flags:
                           character's actions on itself, with their own
                           spells
     --hour                the Vana'diel time at the zone-in
+    --zone-text N,N,...   lines of the zone's dialogue file, one every 2 s
     --weather             the zone's weather at the zone-in
 
 Events travel in-band as chat lines from "xireplay"
@@ -105,6 +106,12 @@ def scene_flags():
     ap.add_argument('--clone', type=int, default=1, help='each mob becomes this many, on a ring around it')
     ap.add_argument('--mob-name', help='every mob shows this name')
     ap.add_argument('--players', type=int, default=0, help='this many geared characters around the zone-in')
+    ap.add_argument('--players-shift',
+                    help='with --players: x,z yalms from the zone-in to '
+                    'the middle of their rings')
+    ap.add_argument('--players-along',
+                    help='with --players: in groups along this route '
+                    '(tools/replay/route.c) instead')
     ap.add_argument('--looks', help='with --players: recordings to copy their looks from (comma-separated)')
     ap.add_argument('--echo', action='store_true', help='with --players: they repeat what the character does to itself')
     ap.add_argument('--echo-spread', type=float, default=0, help='with --echo: stagger their copies over this many seconds')
@@ -118,7 +125,13 @@ def scene_flags():
     ap.add_argument('--npc', action='append',
                     help="spawn one of the zone's NPCs from its npc_list "
                     f'row: {NPC_FORM} (again for more)')
-    ap.add_argument('--weather', help='the zone is in this weather (a name or id) when the character arrives')
+    ap.add_argument('--zone-text',
+                    help="the character says these lines of the zone's "
+                    'dialogue file, by number (comma-separated)')
+    ap.add_argument('--weather',
+                    help='the zone is in this weather (a name or id) when '
+                    'the character arrives; more, comma-separated, follow '
+                    'every 10 s')
     return ap
 
 

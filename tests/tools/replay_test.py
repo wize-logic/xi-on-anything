@@ -246,10 +246,12 @@ class Transforms(unittest.TestCase):
         self.assertEqual(field(s.packets[2][1], replayscene.FIRST_TARGET_BIT), replayscene.entity_id(mob))
 
     def test_players_echo_what_the_character_does_to_itself(self):
+        # pylint: disable=protected-access
         s = self.scene([(1, entity(0x010EA001, 1, 0x1F, look=1)), (2, action(ME, ME))], zone=234)
         looks = replayscene.humanoids(s)
         self.assertEqual(len(looks), 1)
-        self.assertEqual(replayscene._players(s, 3, looks), 3)
+        places = replayscene._ring_places(3, 0, 0, 0)
+        self.assertEqual(replayscene._players(s, looks, places), 3)
         self.assertEqual(replayscene._echo(s, 1.0), 3)
         acts = actions(s)
         self.assertEqual(len(acts), 4)
@@ -258,12 +260,13 @@ class Transforms(unittest.TestCase):
         self.assertEqual(len({at for at, _ in acts}), 4)  # staggered
 
     def test_echo_spells_give_each_character_its_own(self):
+        # pylint: disable=protected-access
         sc = replayscene
         blaze = 249
         start = sc.action_packet(ME, sc.CAST_START, sc.CAST_BEGINS, [(ME, [(0, blaze, sc.BEGINS_CASTING)])])
         finish = sc.action_packet(ME, sc.CAST_FINISH, blaze, [(ME, [(blaze, 34, 230)])])
         s = self.scene([(1, entity(0x010EA001, 1, 0x1F, look=1)), (2, start), (4, finish)], zone=234)
-        sc._players(s, 3, sc.humanoids(s))
+        sc._players(s, sc.humanoids(s), sc._ring_places(3, 0, 0, 0))
         spells = [sc.spell(n, sc.SELF_SPELLS) for n in ('haste', 'regen-iii', 'cure-iv')]
         self.assertEqual(sc._echo(s, 0, spells), 6)
         result = sc.FIRST_TARGET_BIT + 36

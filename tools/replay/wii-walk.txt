@@ -1,0 +1,11 @@
+# A walk through Bastok on the Wii: five city visits, each with geared
+# players, while FFXI_AUTO_WALK=1 walks and turns. It measures what play
+# feels like (loads, swap stalls, memory) rather than a still view. There
+# is no home scene, so the session starts in the first city and stays in
+# the last. Read the game log with tools/wii_play_report.py. See
+# docs/platforms/wii.md.
+scenes/markets-1.jsonl --label markets --group walk --length 60 --players 30 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl
+scenes/lighting-2.jsonl --label port --group walk --length 60 --zone 236 --at 114.10,8.40,-22.94,126 --players 30 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl
+scenes/mines-1.jsonl --label mines --group walk --length 60 --players 30 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl
+scenes/markets-1.jsonl --label markets-back --group walk --length 60 --players 30 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl
+scenes/markets-1.jsonl --label markets-crowd --group walk --length 60 --players 150 --looks scenes/markets-1.jsonl,scenes/mines-1.jsonl

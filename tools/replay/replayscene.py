@@ -624,30 +624,59 @@ def _mob_name(s, name):
     return n
 
 
-def _players(s, n, looks):
-    """n geared characters in rings 3 yalms apart around the zone-in, a second into the scene, each a copy
+def _ring_places(n, x, h, z):
+    """n places in rings 3 yalms apart around x, z, and the way each faces."""
+    for i in range(n):
+        ring, left = 1, i
+        # about one per 2 yalms of a ring
+        while left >= int(math.pi * 3 * ring):
+            left -= int(math.pi * 3 * ring)
+            ring += 1
+        a = 2 * math.pi * left / int(math.pi * 3 * ring)
+        yield (x + 3 * ring * math.cos(a), h, z + 3 * ring * math.sin(a),
+               int(a / (2 * math.pi) * 256 + 128) & 255)
+
+
+def _route_places(n, path):
+    """n places in groups of five, evenly along a route (route.c's file)."""
+    with open(path, encoding='utf-8') as f:
+        points = [tuple(float(v) for v in line.split()[:3])
+                  for line in f if line.strip() and line[0] != '#']
+    ends = points[1:] + points[:1]
+    lengths = [math.hypot(b[0] - a[0], b[1] - a[1])
+               for a, b in zip(points, ends)]
+    groups = (n + 4) // 5
+    for i in range(n):
+        left = sum(lengths) * (i // 5 + 0.5) / groups
+        k = 0
+        while left > lengths[k]:
+            left -= lengths[k]
+            k += 1
+        part = left / lengths[k]
+        x, z, h = (a + part * (b - a) for a, b in zip(points[k], ends[k]))
+        a = 2 * math.pi * (i % 5) / 5
+        yield (x + 1.5 * math.cos(a), h, z + 1.5 * math.sin(a),
+               int(a / (2 * math.pi) * 256 + 128) & 255)
+
+
+def _players(s, looks, places):
+    """A geared character at each place, a second into the scene, each a copy
     of one of looks (in turn) under a free entity index; they stand still."""
-    x, h, z = struct.unpack_from('<fff', s.packets[0][1], 0x0C)
     used = used_indices(s)
     s.added = []
     index = 1023
-    for i in range(n):
+    for i, (x, h, z, facing) in enumerate(places):
         while index > 0 and index in used:
             index -= 1
         if index == 0:
             break
         used.add(index)
-        ring, left = 1, i
-        while left >= int(math.pi * 3 * ring):  # about one character per 2 yalms of a ring
-            left -= int(math.pi * 3 * ring)
-            ring += 1
-        a = 2 * math.pi * left / int(math.pi * 3 * ring)
         d = bytearray(looks[i % len(looks)])
         eid = 0x01000000 | s.zone << 12 | index
         struct.pack_into('<IH', d, 4, eid, index)
         d[0x0A] = 0x17  # position, claim, HP and animation, model: the name comes from the zone's list
-        d[0x0B] = int(a / (2 * math.pi) * 256 + 128) & 255  # facing the middle
-        struct.pack_into('<fff', d, 0x0C, x + 3 * ring * math.cos(a), h, z + 3 * ring * math.sin(a))
+        d[0x0B] = facing
+        struct.pack_into('<fff', d, 0x0C, x, h, z)
         d[0x18:0x1A] = b'\0\0'
         s.packets.append([1.0, d])
         s.added.append(eid)
@@ -768,6 +797,43 @@ def _weather(s, w):
     return before - len(s.packets)
 
 
+def _zone_text(s, numbers, every=2.0):
+    """The character says lines of the zone's dialogue file (0x036), by number.
+
+    One every `every` seconds from three seconds after the start marker,
+    round and round until the end. The top bit of the number asks for the
+    line alone, without a name before it.
+    """
+    start, end = mark(s, 'start') or 0, mark(s, 'end') or s.duration()
+    own, index = struct.unpack_from('<IH', s.packets[0][1], 0x04)
+    at, k = start + 3, 0
+    while at < end:
+        line = numbers[k % len(numbers)] | 0x8000
+        d = struct.pack('<HHIHHI', 0x036 | 4 << 9, 0, own, index, line, 0)
+        s.packets.append([at, bytearray(d)])
+        at, k = at + every, k + 1
+    s.packets.sort(key=lambda p: p[0])
+    return k
+
+
+def _weather_changes(s, ids, every=10.0):
+    """The weather changes (0x057) to each of ids in turn.
+
+    One change every `every` seconds from the start marker on.
+    """
+    start, end = mark(s, 'start') or 0, mark(s, 'end') or s.duration()
+    game_time = struct.unpack_from('<I', s.packets[0][1], 0x3C)[0]
+    at, k = start + every, 0
+    while at < end:
+        now = (game_time + int(at * 25)) & 0xFFFFFFFF
+        d = struct.pack('<HHIHH', WEATHER | 3 << 9, 0, now, ids[k % len(ids)],
+                        0)
+        s.packets.append([at, bytearray(d)])
+        at, k = at + every, k + 1
+    s.packets.sort(key=lambda p: p[0])
+    return k
+
+
 def _silence(s):
     """No battle-log text for actions: every message id in them is zeroed; the actions still play."""
     n = 0
@@ -827,6 +893,10 @@ def transform(s, a, base):
     if a.mob_spells:
         names = sorted(SPELLS) if a.mob_spells == 'all' else a.mob_spells.split(',')
         notes.append(f'{_mob_spells(s, [spell(n) for n in names], a.mob_spells_every)} mob spells')
+    if a.zone_text:
+        numbers = [int(n) for n in a.zone_text.split(',')]
+        lines = _zone_text(s, numbers)
+        notes.append(f"{lines} lines of the zone's dialogue")
     if a.mob_name:
         notes.append(f'{_mob_name(s, a.mob_name)} mob updates named {a.mob_name!r}')
     if a.players:
@@ -837,7 +907,17 @@ def transform(s, a, base):
                 looks += humanoids(Scene.load(p if os.path.isabs(p) else os.path.join(base, p)))
         if not looks:
             raise ValueError('--players: no geared NPCs to copy looks from (--looks a city recording)')
-        notes.append(f'{_players(s, a.players, looks)} players ({len(looks)} looks)')
+        shift = tuple(float(v) for v in (a.players_shift or '0,0').split(','))
+        if len(shift) != 2:
+            raise ValueError(f'--players-shift {a.players_shift}: x,z')
+        x, h, z = struct.unpack_from('<fff', s.packets[0][1], 0x0C)
+        if a.players_along:
+            places = _route_places(a.players,
+                                   os.path.join(base, a.players_along))
+        else:
+            places = _ring_places(a.players, x + shift[0], h, z + shift[1])
+        added = _players(s, looks, places)
+        notes.append(f'{added} players ({len(looks)} looks)')
         if a.echo:
             spells = None
             if a.echo_spells:
@@ -852,8 +932,12 @@ def transform(s, a, base):
         _hour(s, parse_hour(a.hour))
         notes.append(f'arrives at {a.hour}')
     if a.weather:
-        _weather(s, weather_id(a.weather))
+        ids = [weather_id(w) for w in a.weather.split(',')]
+        _weather(s, ids[0])
         notes.append(f'weather {a.weather} from the zone-in')
+        if len(ids) > 1:
+            changes = _weather_changes(s, ids[1:] + ids[:1])
+            notes.append(f'{changes} weather changes')
     if not a.chat:
         notes.append(f'{_silence(s)} actions silenced')
     return notes
