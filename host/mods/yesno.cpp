@@ -14,6 +14,7 @@
  * 70) on its key.
  */
 #include <float.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <SDL3/SDL.h>
