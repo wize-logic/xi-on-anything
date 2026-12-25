@@ -156,6 +156,14 @@ fn path_arg(p: &Path) -> String {
     plain_path(&p.to_string_lossy())
 }
 
+/// Settings › Language for host64, whose own default is English.
+fn language_args(language: &str) -> Vec<String> {
+    match language {
+        "ja" => vec!["--language".into(), "ja".into()],
+        _ => Vec::new(),
+    }
+}
+
 /// host64's command line (without the password, which goes in FFXI_PASSWORD). A provider's
 /// accounts add their own arguments (`play.prepare`).
 fn host_args(paths: &Paths, account: &Account, otp: &str) -> Vec<String> {
@@ -286,6 +294,7 @@ fn launch_mobile(app: &AppHandle, cfg: &LauncherConfig, paths: &Paths, req: &Lau
         args.extend(["--game".into(), account.game_path.clone()]);
     }
     args.extend(["--data-dir".into(), paths.config_dir.to_string_lossy().into_owned()]);
+    args.extend(language_args(&cfg.language));
     addons::for_launch(&paths.config_dir, &account.id)?;
     // the phone's game starts with its addon host off (android_main.c): on when the account has any
     // addon enabled, which it then runs from the same data folder, as host64 does on a PC
@@ -435,6 +444,7 @@ fn run(app: &AppHandle, running: &Running, cfg: &LauncherConfig, paths: &Paths, 
     args.extend(extra.args);
     // Settings › Graphics API; a client without that back end, or from before --gfx, uses its own
     args.extend(crate::gfx::args(&cfg.gfx));
+    args.extend(language_args(&cfg.language));
     log_line(app, &log, &format!("> {} {}", host.display(), args.join(" ")));
 
     let mut cmd = installer::system(&host);
@@ -648,6 +658,13 @@ mod tests {
         a.dats = vec![a.game_path.clone()];
         assert!(check(&p, &a, true).is_ok());
         let _ = std::fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn only_a_language_other_than_english_is_passed() {
+        assert!(language_args("").is_empty());
+        assert!(language_args("en").is_empty());
+        assert_eq!(language_args("ja"), ["--language", "ja"]);
     }
 
     #[test]

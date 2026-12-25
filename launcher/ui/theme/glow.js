@@ -13,7 +13,8 @@ const CFG = {
   bloom:        1.0,   /* soft glow and glints */
   motes:        28,    /* floating light motes (max 48) */
   parallax:     0.012, /* mouse parallax, in screen widths */
-  maxDpr:       1.5
+  maxDpr:       1.5,
+  deckScale:    0.6    /* Steam Deck: draw at this share of the screen size, the browser stretches it */
 };
 
 const IMG = "theme/bg.jpg";
@@ -193,7 +194,8 @@ void main(){
   let frames = 0, fpsT = 0, fps = 0;
 
   function resize(){
-    const dpr = Math.min(window.devicePixelRatio || 1, CFG.maxDpr);
+    const deck = document.documentElement.classList.contains("deck");
+    const dpr = deck ? CFG.deckScale : Math.min(window.devicePixelRatio || 1, CFG.maxDpr);
     const w = Math.max(1, Math.round(innerWidth * dpr));
     const h = Math.max(1, Math.round(innerHeight * dpr));
     if (canvas.width !== w || canvas.height !== h){

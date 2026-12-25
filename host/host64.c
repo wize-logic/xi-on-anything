@@ -81,10 +81,12 @@
  * gear model ids up to 4095. full: those, plus spell and job-ability ids up
  * to 0xFFF. They need the server's DATs in a --dats overlay.
  *
+ * --language en|ja: the language of the game's text, English by default.
+ *
  * An app bundle's keys set the defaults for --ui-aspect (FFXIUIAspect),
  * --nameplates and --nameplate-scale (FFXINameplates, FFXINameplateScale),
- * --draw-distance (FFXIDrawDistance), --lod (FFXILod) and --cexi
- * (FFXICexi).
+ * --draw-distance (FFXIDrawDistance), --lod (FFXILod), --cexi
+ * (FFXICexi) and --language (FFXILanguage).
  *
  * There are two ways to sign in:
  *  - --session: a session value V the lobby checks. It comes from a launcher
@@ -148,8 +150,10 @@
 #include "addons/addons.h"
 #include "svc/game.h"
 #include "svc/packets.h"
+#include "svc/res.h"
 #include "svc/svc.h"
 #include "addons/host.h"
+#include "mods/mods.h"
 #if defined(_WIN32) || defined(__SWITCH__) || defined(XI_SAMPLER_POSIX)
 #include "sampler.h"
 #endif
@@ -1598,6 +1602,9 @@ static float fx_peek(const char *key, float def)
 
 #endif
 #if !defined(FFXI_WII) && !defined(__SWITCH__)
+static const char game_key[] =
+	"HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\SquareEnix\\FinalFantasyXI";
+
 /*
  * The world's size. The game draws its 3D into a background of 0003 x
  * 0004 pixels, then copies it onto the window (0001 x 0002). The settings
@@ -1615,8 +1622,6 @@ static float fx_peek(const char *key, float def)
  */
 static void world_size(void)
 {
-	static const char KEY[] =
-		"HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\SquareEnix\\FinalFantasyXI";
 	const char *env = getenv("FFXI_WORLD_SIZE");
 	uint32_t w = 0, h = 0, bw, bh;
 	float scale = 1.0f;
@@ -1627,7 +1632,8 @@ static void world_size(void)
 			"[recomp] world: the settings file's size (FFXI_WORLD_SIZE)\n");
 		return;
 	}
-	if (!reg_get_dword(KEY, "0001", &w) || !reg_get_dword(KEY, "0002", &h))
+	if (!reg_get_dword(game_key, "0001", &w) ||
+	    !reg_get_dword(game_key, "0002", &h))
 		w = h = 0;
 	if (env && *env) {
 		if (sscanf(env, "%ux%u", &bw, &bh) < 2)
@@ -1659,8 +1665,8 @@ static void world_size(void)
 		return;
 	}
 	bw &= ~1u, bh &= ~1u;
-	reg_override_dword(KEY, "0003", bw);
-	reg_override_dword(KEY, "0004", bh);
+	reg_override_dword(game_key, "0003", bw);
+	reg_override_dword(game_key, "0004", bh);
 	fprintf(stderr, "[recomp] world %ux%u for a window of %ux%u (%s)\n", bw,
 		bh, w, h, why);
 }
@@ -1819,8 +1825,13 @@ static SDL_AtomicInt g_chat_taps;
 static bool SDLCALL chat_tap(void *unused, SDL_Event *e)
 {
 	(void)unused;
-	if (e->type ==
-	    SDL_EVENT_FINGER_UP) /* the keyboard's own keys are not the game's fingers */
+	/*
+	 * The keyboard's own keys are not the game's fingers, and a finger a
+	 * mod holds (the chat mod's card) is the mod's. Touch's own watch runs
+	 * first, so a mod has taken the finger by its down.
+	 */
+	if (e->type == SDL_EVENT_FINGER_DOWN &&
+	    !mods_pointer_held((int)(e->tfinger.fingerID & 0x7FFFFFFF)))
 		SDL_AddAtomicInt(&g_chat_taps, 1);
 	return true;
 }
@@ -1857,12 +1868,16 @@ static void chat_keyboard(void)
 		/*
 		 * The chat line, at the foot of the game, is the text input
 		 * area. While the keyboard is up, SDL slides the view up just
-		 * enough to keep it above the keyboard, plus 12 points.
+		 * enough to keep it above the keyboard, plus 12 points. The
+		 * chat mod shows what is typed in a card in the top half, so
+		 * there the area is the top and nothing slides.
 		 */
 		SDL_Rect safe, line;
 		if (SDL_GetWindowSafeArea(win, &safe)) {
 			line = (SDL_Rect){ safe.x, safe.y + safe.h - 32, safe.w,
 					   32 + 12 };
+			if (mods_blocks(MOD_BLOCK_CHAT_LOG))
+				line.y = safe.y, line.h = 32;
 			SDL_SetTextInputArea(win, &line, 0);
 		}
 		SDL_PropertiesID p = SDL_CreateProperties();
@@ -2254,6 +2269,18 @@ static int bundled_path(const char *argv0, const char *name, char *out,
 	return 0;
 }
 
+/* "en" or "ja" (--language, FFXILanguage). Returns 0 for anything else. */
+static int set_language(const char *name)
+{
+	if (!strcmp(name, "en"))
+		gamecore_set_language(GAMECORE_ENGLISH);
+	else if (!strcmp(name, "ja"))
+		gamecore_set_language(GAMECORE_JAPANESE);
+	else
+		return 0;
+	return 1;
+}
+
 static void report_overlay(const char *name, unsigned files)
 {
 	rt_log("[recomp] dats: %s, %u files\n", name, files);
@@ -2610,7 +2637,7 @@ int main(int argc, char **argv)
                                      * session, a private PlayOnline server the game's hosts go to */
 	int nameplates_given = 0, nameplate_scale_given = 0,
 	    ui_aspect_given = 0, draw_given = 0, fps_given = 0, lod_given = 0;
-	int cexi = CEXI_OFF, cexi_given = 0;
+	int cexi = CEXI_OFF, cexi_given = 0, language_given = 0;
 	float ui_aspect = 0.0f;
 	for (int i = 1; i + 1 < argc; i += 2) {
 		if (!strcmp(argv[i], "--game"))
@@ -2853,6 +2880,13 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			cexi_given = 1;
+		} else if (!strcmp(argv[i], "--language")) {
+			if (!set_language(argv[i + 1])) {
+				fprintf(stderr,
+					"--language: en (English) or ja (Japanese)\n");
+				return 2;
+			}
+			language_given = 1;
 		} else if (!strcmp(argv[i], "--authport") ||
 			   !strcmp(argv[i], "--dataport") ||
 			   !strcmp(argv[i], "--viewport")) {
@@ -2895,11 +2929,15 @@ int main(int argc, char **argv)
 	if (!cexi_given && app_default("FFXICexi", app_val, sizeof app_val) &&
 	    (cexi = cexi_parse(app_val)) < 0)
 		cexi = CEXI_OFF;
+	if (!language_given &&
+	    app_default("FFXILanguage", app_val, sizeof(app_val)))
+		set_language(app_val);
 	if (!game) {
 		fprintf(stderr,
 			"usage: host64 --game <FINAL FANTASY XI folder> [--reg f.reg]... [--reg-overlay f.reg] [--reg-final f.reg]... [--data-dir folder] "
 			"[--server name] [--session V [--auth block] | --user name [--pass p] [--otp code] [--authport n] "
 			"[--dataport n] [--viewport n] [--trust on|off]] [--loader-version a.b.c] [--dats folder]... [--nameplates fix|off] [--nameplate-scale s] [--draw-distance k] [--lod near|game] [--cexi off|items|full]\n");
+		fprintf(stderr, "       [--language en|ja]\n");
 		return 2;
 	}
 	if (!lsb.password)
@@ -3408,6 +3446,15 @@ int main(int argc, char **argv)
 	gxworld_setup();
 #endif
 	frame_setup();
+#ifdef XI_GFX_NULL
+	if (frame_sim.fps) {
+		const char *audio = getenv("FFXI_HEADLESS_AUDIO");
+
+		/* Each playing voice wakes a guest thread every millisecond. */
+		if (!audio || strcmp(audio, "1"))
+			reg_override_dword(game_key, "0007", 0);
+	}
+#endif
 	setup_cull_prime();
 #ifdef FFXI_WII
 	setup_ps2_heap();
@@ -3428,6 +3475,8 @@ int main(int argc, char **argv)
 		const char *off = getenv("FFXI_ADDONS");
 
 		svc_init(&ss);
+		if (gamecore_language() == GAMECORE_JAPANESE)
+			res_set_default_lang(RES_LANG_JA);
 		if (!off || strcmp(off, "0")) {
 			AddonsSetup as = { fps_field, fps_request };
 

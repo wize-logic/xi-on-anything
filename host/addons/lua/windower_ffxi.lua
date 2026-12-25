@@ -384,7 +384,7 @@ return function(windower, h)
         local li = logged_in()
         local i = {
             logged_in = li,
-            language = 'English',
+            language = xi.res.default_lang() == 1 and 'Japanese' or 'English',
             time = t % 1440,
             day = math.floor((t % 11520) / 1440),
             moon = moon,

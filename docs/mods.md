@@ -10,6 +10,9 @@ interface in a box over the world), the game's windows, claims and game
 state. Lua addons are separate
 (see [addons.md](addons.md)).
 
+How the layers fit together, and why, is in
+[mods-architecture.md](mods-architecture.md).
+
 ## A mod's folder
 
 ```

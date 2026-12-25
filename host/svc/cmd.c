@@ -516,6 +516,13 @@ static int host_command(const char *line)
 
 /* --- routing -------------------------------------------------------------- */
 
+static int g_typed_text;
+
+void xi_cmd_typed_text(int on)
+{
+	g_typed_text = on;
+}
+
 int xi_command(const char *in, int mode, int injected)
 {
 	static int depth;
@@ -529,7 +536,7 @@ int xi_command(const char *in, int mode, int injected)
 		return 1;
 	}
 	/* Aliases match the first word. */
-	{
+	if (!g_typed_text || injected) {
 		char first[256];
 		size_t k = 0;
 		while (line[k] && line[k] != ' ' && k + 1 < sizeof first)
@@ -550,7 +557,7 @@ int xi_command(const char *in, int mode, int injected)
 			return 1;
 		}
 	}
-	if ((line[0] == '/') && host_command(line))
+	if ((!g_typed_text || injected) && line[0] == '/' && host_command(line))
 		return 1;
 
 	struct xi_event e;

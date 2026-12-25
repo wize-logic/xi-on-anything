@@ -602,7 +602,7 @@ local run_commands
 run_commands = function(list, from)
     for i = from, #list do
         -- a leading '@' only keeps the command out of the console's echo
-        local cmd = list[i]:match('^%s*@?%s*(.-)%s*$')
+        local cmd, trailing = list[i]:match('^%s*@?%s*(.-)(%s*)$')
         if cmd ~= '' then
             local word, rest = cmd:match('^(%S+)%s*(.*)$')
             local lw = word:lower():gsub('^//', '')
@@ -610,6 +610,8 @@ run_commands = function(list, from)
                 xi.tasks.once(tonumber(rest) or 0, run_commands, list, i + 1)
                 return
             elseif lw == 'input' then
+                -- Shortcuts checks its requeued line byte for byte.
+                if rest ~= '' then rest = rest .. trailing end
                 native.chat.run(rest, 1)
             elseif cmd:sub(1, 1) == '/' and cmd:sub(2, 2) ~= '/' then
                 native.chat.run(cmd, 1)

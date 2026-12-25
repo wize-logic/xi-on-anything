@@ -42,6 +42,7 @@
 #include "gwin.h"
 #include "plat.h"
 #include "../modern.h"
+#include "../mods/mods.h"
 
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -1143,6 +1144,7 @@ void addons_init(const AddonsSetup *s)
 	xi_input_set_layer(&g_gui_layer);
 	xi_input_on_quit(addons_shutdown);
 	xi_gui_init();
+	mods_init();
 	xi_log("data in %s", xi_data_dir());
 	/*
 	 * The host's addresses go to Lua as numbers, and ffi.cast takes one
@@ -1183,6 +1185,7 @@ void addons_frame(void)
 	g_started = 1;
 	xi_prof_frame();
 	xi_manage_frame();
+	mods_frame();
 	for (unsigned i = 0; i < g_naddons; ++i) {
 		Addon *a = g_addons[i];
 
@@ -1202,6 +1205,7 @@ void addons_frame(void)
 		xi_gui_begin(w, h);
 		xi_frame_draw("present");
 		draw_run(w, h);
+		xi_gui_mods();
 		xi_gui_gamepad();
 		xi_gui_end();
 		xi_frame_draw("postrender");

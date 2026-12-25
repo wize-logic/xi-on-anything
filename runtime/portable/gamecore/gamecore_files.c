@@ -326,7 +326,7 @@ static int title_component(int32_t extra, char *out, size_t n)
 static void core_path(uint32_t id, int32_t extra, const char *extra_str,
 		      char *out, size_t n)
 {
-	const int lang = 1; /* slot 421: the US/English client */
+	const int lang = gamecore_language();
 	const char *home = "home00";
 	char t[64] = "";
 	out[0] = 0;

@@ -41,9 +41,11 @@ extern "C" {
 #include "host.h"
 #include "d3d_ffi.h"
 #include "../modern.h"
+#include "../mods/mods.h"
 #include "../svc/overlay.h"
 #include "plat.h"
 }
+#include "cjk.h"
 
 #include <SDL3/SDL.h>
 
@@ -523,9 +525,9 @@ static ImFont *g_default_font;
  */
 static std::unordered_map<ImFont *, float> g_font_em;
 
-static float em_factor(const std::string &path)
+float xi_font_em_factor(const char *path)
 {
-	FILE *fp = fopen(path.c_str(), "rb");
+	FILE *fp = fopen(path, "rb");
 	if (!fp)
 		return 1.0f;
 	unsigned char b[4096];
@@ -811,7 +813,7 @@ static ImFont *font_for(const std::string &family, int bold, int italic)
 		f = ImGui::GetIO().Fonts->AddFontFromFileTTF(path.c_str(),
 							     16.0f, &cfg);
 		if (f)
-			g_font_em[f] = em_factor(path);
+			g_font_em[f] = xi_font_em_factor(path.c_str());
 	}
 	if (!f) {
 		xi_log_once(
@@ -822,6 +824,7 @@ static ImFont *font_for(const std::string &family, int bold, int italic)
 		f = g_default_font;
 	}
 	g_fonts[key] = f;
+	xi_cjk_attach(ImGui::GetIO().Fonts);
 	return f;
 }
 
@@ -1510,6 +1513,7 @@ static void begin_imgui_frame(uint32_t w, uint32_t h)
 	last = now;
 	io.ConfigFlags &=
 		~ImGuiConfigFlags_NavEnableKeyboard; /* even an addon's */
+	xi_cjk_attach(io.Fonts); /* the fonts addons loaded */
 	ImGui::NewFrame();
 	if (g_close_popups) /* Escape (xi_gui_key) */
 		ImGui::ClosePopupsExceptModals(), g_close_popups = 0;
@@ -1528,7 +1532,7 @@ extern "C" void xi_gui_begin(uint32_t w, uint32_t h)
 	memset(g_d3d_reset, 0, sizeof(g_d3d_reset));
 	g_has_d3d = 0;
 	if (!modern_pad_window() && !xi_any_imgui_listener() &&
-	    !has_visible_objects() && !g_imgui_dirty) {
+	    !has_visible_objects() && !g_imgui_dirty && !mods_wants_draw()) {
 		g_has_imgui = 0;
 		g_has_objects = 0;
 		g_imgui_active = 0;
@@ -1616,6 +1620,20 @@ static int build_objects(void)
  * axis is picked from a list, or by Record, which takes the next button pressed
  * on the controller. Every change is saved and applied at once.
  */
+/* The mods' drawing (host/mods), over the addons'. */
+extern "C" void xi_gui_mods(void)
+{
+	if (!mods_wants_draw())
+		return;
+	if (!g_in_frame) {
+		if (!g_frame_w || !g_frame_h)
+			return;
+		begin_imgui_frame(g_frame_w, g_frame_h);
+	}
+	ImGuiIO &io = ImGui::GetIO();
+	mods_draw(io.DisplaySize.x, io.DisplaySize.y);
+}
+
 extern "C" void xi_gui_gamepad(void)
 {
 	if (!modern_pad_window())
@@ -1744,7 +1762,7 @@ extern "C" void xi_gui_end(void)
 			io.WantCaptureKeyboard || io.WantTextInput ||
 			(GImGui && GImGui->OpenPopupStack.Size > 0);
 	g_imgui_active = g_imgui_dirty || xi_any_imgui_listener() ||
-			 modern_pad_window();
+			 modern_pad_window() || mods_wants_draw();
 }
 
 /* --- input ---------------------------------------------------------------- */

@@ -182,7 +182,7 @@ body { background: transparent; }
   animation: pol-panel var(--pol-slow) var(--pol-out) both;
 }
 #home::before {
-  content: "Play"; position: absolute; left: -6px; top: -22px; height: 32px; padding: 0 22px;
+  content: attr(data-caption); position: absolute; left: -6px; top: -22px; height: 32px; padding: 0 22px;
   display: flex; align-items: center; background: #fff; border: 4px solid var(--pol-navy); border-radius: 16px;
   font-weight: 700; font-size: 14px; color: var(--pol-ink);
 }
@@ -327,7 +327,7 @@ body { background: transparent; }
 
 /* home: the Accounts panel */
 #home { display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; gap: 0; padding: 26px 22px 20px; bottom: 110px; transition: opacity var(--pol-base) var(--pol-out); }
-#home::before { content: "Accounts"; }
+#home::before { content: attr(data-caption); }
 .avatars, .who, #no-accounts { display: none !important; }
 body[data-view="addons"] #home, body[data-view="settings"] #home, body[data-view="phone"] #home { opacity: 0; pointer-events: none; }
 .acct-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
@@ -528,7 +528,7 @@ body:not(.signin-open) #phase-select { display: none; }
 #sheet-settings .card-head, #sheet-addons .card-head, #sheet-phone .card-head { padding-top: 22px; min-height: 22px; }
 #sheet-settings .card-head, #sheet-addons .card-head, #sheet-phone .card-head { border-bottom: none; padding-top: 10px; }
 #phone-title { font-size: 0; }
-#phone-title::after { content: "Phone"; font-size: 14px; }
+#phone-title::after { content: attr(data-caption); font-size: 14px; }
 
 /* account rows, as the PlayOnline ID row: an emblem, a dark pill with the id, the name under it */
 .acct-row {

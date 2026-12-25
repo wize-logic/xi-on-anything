@@ -47,6 +47,7 @@ void res_init(const char *game_dir, const char *const *overlays,
 void res_shutdown(void);
 /* Which language RES_LANG_DEFAULT means (RES_LANG_JA or RES_LANG_EN). */
 void res_set_default_lang(int lang);
+int res_default_lang(void);
 
 /* --- files ---------------------------------------------------------------- */
 
@@ -59,6 +60,12 @@ int res_file_path(uint32_t file_id, char *out, size_t n);
 int res_file_relpath(uint32_t file_id, char *out, size_t n);
 /* A whole file. The caller frees it. NULL if missing. */
 uint8_t *res_file_read(uint32_t file_id, size_t *size);
+
+/*
+ * A zone map's image (xi_game_map's file) as w x h R, G, B, A bytes, rows
+ * top down, fully opaque. The caller frees it. NULL if it cannot.
+ */
+uint8_t *res_map_rgba(uint32_t file_id, int *w, int *h);
 
 /* --- text ----------------------------------------------------------------- */
 
@@ -271,7 +278,7 @@ typedef struct ResSpell {
 	uint8_t cast_time; /* quarter seconds */
 	uint8_t recast_delay; /* quarter seconds */
 	int16_t levels[24]; /* by job id; -1 can't learn; see job_point_mask */
-	uint16_t id; /* recast id */
+	uint16_t id; /* default order in the game's magic lists (0x1022d780) */
 	uint16_t icon_nq, icon_hq;
 	uint8_t requirements;
 	int8_t range;

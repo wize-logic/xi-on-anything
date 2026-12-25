@@ -37,6 +37,7 @@ int xi_chat_input_open(void);
  * idle). iOS shows its keyboard then.
  */
 int xi_chat_typing(void);
+/* Replaces the chat line's text and puts the cursor at its end. */
 void xi_chat_set_input(const char *text);
 
 #ifdef __cplusplus

@@ -1456,6 +1456,14 @@ void user32_set_window(uint32_t hwnd, int mode, int width, int height)
 		return;
 	uint32_t dw = 0, dh = 0, hz;
 	user32_desktop_mode(&dw, &dh, &hz);
+#ifdef SDL_PLATFORM_IOS
+	/*
+	 * iOS gives the desktop in portrait, whatever way the app is turned.
+	 * The window fills the screen, so the size asked is the desktop's.
+	 */
+	if (mode == 3)
+		dw = (uint32_t)width, dh = (uint32_t)height;
+#endif
 	w->style =
 		(w->style & 0x10000000u) |
 		(mode == 1 ? 0x00CF0000u : 0x80000000u); /* WS_VISIBLE kept */

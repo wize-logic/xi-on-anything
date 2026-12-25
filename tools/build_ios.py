@@ -216,7 +216,7 @@ def host(t, embed=False, split=False):
     sources = build_posix.PORTABLE + build_posix.HOST_SOURCES + build_posix.ADDON_SOURCES
     # split: the sources that name a game build's addresses (build.h) are compiled on the phone with the
     # player's build's build.h (game_kit), as Android's are (build_android.py --split-game)
-    device = [s for s in sources if split and not s.startswith('generated/') and build_posix.names_build(s)]
+    device = [s for s in sources if split and build_posix.names_build(s)]
     objs += t.compile([s for s in sources if s != 'host/host64.c' and s not in device], 'host', ours)
     if 'host/host64.c' not in device:
         objs += t.compile(['host/host64.c'], 'host64', ours + ['-Dmain=xi_host_main'])
@@ -328,8 +328,11 @@ def game_kit(t, objs, game, device, device_objs, base, ours, archives, link_flag
             return os.path.join(kit, 'sdk', os.path.relpath(h, sdk))
         if h.startswith(resource + os.sep):
             return os.path.join(kit, 'resource', os.path.relpath(h, resource))
-        if os.path.dirname(h) == generated:
-            return None if os.path.basename(h) == 'build.h' else os.path.join(kit, 'gen', os.path.basename(h))
+        if h == os.path.join(generated, 'build.h'):
+            return None
+        if os.path.dirname(h) in (generated, os.path.join(generated, 'mods')):
+            # beside our headers, which these include by relative path
+            return os.path.join(kit, 'tree', os.path.relpath(h, root))
         if h.startswith(generated + os.sep):
             return None  # a part's own headers (funcs.h): the phone's translation makes them
         if os.path.basename(h) == 'build.h':
@@ -357,7 +360,7 @@ def game_kit(t, objs, game, device, device_objs, base, ours, archives, link_flag
                 i += 2 if f == '-I' else 1
                 full = os.path.realpath(os.path.join(ROOT, d))
                 if full == generated:
-                    out.append('-I@KIT@/gen')
+                    out += ['-I@KIT@/tree/generated', '-I@KIT@/gen']
                 elif full.startswith(generated + os.sep):
                     out.append('-I@KIT@/src/' + os.path.relpath(full, generated))
                 elif (full + os.sep).startswith(root + os.sep):

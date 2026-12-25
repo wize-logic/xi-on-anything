@@ -9309,6 +9309,13 @@ static struct {
 		st_game_shadows;
 	GfxScene wcam; /* the scene renderer's camera this scene (d3d8_world_scene): the stand-in when the game gave none */
 	GfxTex *wcam_rt; /* the target it drew into (NULL: none this scene) */
+	/*
+	 * The frame wcam was taken in. The frame's first walk sets it, and
+	 * the zone's walk if it came later. The characters are drawn in
+	 * batches after the zone, each with its own fog. Taking the last
+	 * walk's made the effects' fog jump between them from frame to frame.
+	 */
+	uint32_t wcam_frame;
 	/* the trace (scene_trace): what each of the last frames did with the world's scene */
 	uint32_t frame, tr_late, tr_draws, tr_targets;
 	char tr_why;
@@ -9511,6 +9518,18 @@ static void scene_finish(const char *why)
 		memcpy(sc->fog, g_scene.wcam.fog, sizeof sc->fog);
 		g_scene.cam_rank = 1;
 	}
+	/*
+	 * The fog comes from the zone, as the scene renderer drew it, whichever
+	 * of the game's draws gave the camera. Which draw that is depends on
+	 * the view, and each has its own fog range.
+	 */
+	if (g_scene.draws && !g_scene.done && g_scene.cam_rank &&
+	    g_scene.wcam_rt && g_scene.wcam_rt == g_scene.rt) {
+		GfxScene *sc = &g_scene.s;
+
+		memcpy(sc->fogcolor, g_scene.wcam.fogcolor, 16);
+		memcpy(sc->fog, g_scene.wcam.fog, sizeof(sc->fog));
+	}
 	/* a camera from this scene's own draws (cam_rank), not one kept from an earlier scene: first person by day
      * finds none, and the effects ran on the last third-person view for as long as it lasted (#106) */
 	if (g_scene.draws && !g_scene.done && g_scene.cam_rank &&
@@ -9602,8 +9621,16 @@ static void scene_note(GfxDraw *d)
          * nameplates and floating text there, blended, before it draws the scene onto the back buffer;
          * the effects go under them, not over. (Not the probe's own screen-space quads there, which
          * are opaque - and textured, some frames.) */
+		/*
+		 * In the scene's own target the nameplates test depth. A
+		 * blended screen-space quad that does not comes in the middle
+		 * of the world now and then. Ending the scene there left the
+		 * rest of the world unfogged for those frames, and the water,
+		 * walls and decorations flickered with it.
+		 */
 		else if (d->vs.rhw && c == g_scene.rt &&
-			 (g_dev.rt == g_dev.backbuffer || d->pipe.blend))
+			 (g_dev.rt == g_dev.backbuffer ||
+			  (d->pipe.blend && d->depth.zenable)))
 			scene_finish("interface");
 		/*
 		 * Effects over the world (flames, glows, spells): blended, no
@@ -12877,7 +12904,8 @@ GfxBuf *d3d8_world_ibuf(uint32_t iface, uint32_t *size, uint32_t *index_size)
  * Only a stand-in: taken over the game's camera whenever this drew first, the effects' camera and fog changed with the
  * order of the frame's draws, from frame to frame - a strobe. */
 void d3d8_world_scene(const float view[16], const float proj[16],
-		      const uint32_t vp[6], uint32_t zone_items)
+		      const uint32_t vp[6], uint32_t zone_items,
+		      const float *zone_fog)
 {
 	d3dw_sync_at(
 		"d3d8_world_scene"); /* (the device's state is the worker's while it runs) */
@@ -12910,6 +12938,9 @@ void d3d8_world_scene(const float view[16], const float proj[16],
 	if (g_scene.done)
 		return;
 	g_scene.draws++;
+	if (g_scene.wcam_rt == c && g_scene.wcam_frame == g_scene.frame &&
+	    !zone_fog)
+		return;
 	const uint32_t *rs = g_dev.cur.rs;
 	GfxScene *w = &g_scene.wcam;
 	memcpy(w->proj, proj, 64);
@@ -12919,7 +12950,15 @@ void d3d8_world_scene(const float view[16], const float proj[16],
 	color4(w->fogcolor, rs[34]);
 	w->fog[0] = u2f(rs[36]), w->fog[1] = u2f(rs[37]),
 	w->fog[2] = rs[28] ? 1.0f : 0.0f;
+	/* the device's fog is what the last draw left, not the zone's */
+	if (zone_fog) {
+		w->fog[0] = zone_fog[0];
+		w->fog[1] = zone_fog[1];
+		w->fog[2] = 1.0f;
+		memcpy(w->fogcolor, zone_fog + 2, 12);
+	}
 	g_scene.wcam_rt = c;
+	g_scene.wcam_frame = g_scene.frame;
 }
 
 int d3d8_world_begin(uint32_t vp[6], uint32_t game_vp[6])

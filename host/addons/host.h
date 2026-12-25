@@ -179,6 +179,7 @@ void xi_gui_begin(uint32_t w, uint32_t h);
 void xi_gui_end(void);
 /* The Gamepad window (F12, host/modern.c), inside the overlay's frame. */
 void xi_gui_gamepad(void);
+void xi_gui_mods(void);
 int xi_gui_in_frame(void);
 /*
  * Call around one addon's drawing event. Whatever it leaves open in ImGui
@@ -190,6 +191,9 @@ void xi_gui_addon_end(Addon *a);
 int xi_gui_mouse(int msg, int x, int y, int delta);
 int xi_gui_key(uint32_t vk, int down, uint32_t scancode);
 int xi_gui_text(const char *utf8);
+/* A texture from w x h pixels of RGBA (or BGRA), for ImGui; 0 on failure. */
+uint32_t xi_gui_texture_memory(const uint8_t *data, size_t n, int w, int h,
+			       int bgra, int *ow, int *oh);
 /* The game's window gaining (1) or losing (0) focus, or the mouse leaving. */
 void xi_gui_focus(int on);
 void xi_gui_mouse_leave(void);

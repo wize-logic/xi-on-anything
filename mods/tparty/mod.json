@@ -1,0 +1,7 @@
+{
+  "name": "tparty",
+  "title": "TParty",
+  "version": "1.0",
+  "platforms": ["*"],
+  "default": "off"
+}

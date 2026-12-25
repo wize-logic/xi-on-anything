@@ -1,0 +1,13 @@
+{
+  "name": "autotarget",
+  "title": "Auto-target",
+  "version": "1.0",
+  "platforms": ["*"],
+  "needs": {
+    "sites": [
+      "wraps.target_auto", "addresses.target_check",
+      "addresses.target_subject", "addresses.target_left",
+      "addresses.target_right"
+    ]
+  }
+}

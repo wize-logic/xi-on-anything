@@ -5,7 +5,10 @@
  * state, DATs, chat and packets. The browser gets its own addons (HTML and
  * JS over the canvas).
  */
+#include <stdint.h>
+
 #include "addons/addons.h"
+#include "mods/mods.h"
 
 #ifdef FFXI_WII
 #include <stdlib.h>
@@ -164,4 +167,48 @@ void discord_frame(void)
 
 void discord_signin_frame(void)
 {
+}
+
+/* No mods without the addon host (host/mods). */
+int mods_on(int i)
+{
+	(void)i;
+	return 0;
+}
+
+void mods_set_on(int i, int on)
+{
+	(void)i;
+	(void)on;
+}
+
+int mods_blocks(int block)
+{
+	(void)block;
+	return 0;
+}
+
+int mods_pointer(int id, int phase, float x, float y)
+{
+	(void)id;
+	(void)phase;
+	(void)x;
+	(void)y;
+	return 0;
+}
+
+int mods_pointer_held(int id)
+{
+	(void)id;
+	return 0;
+}
+
+int mods_sheet_up(void)
+{
+	return 0;
+}
+
+int mods_escape(void)
+{
+	return 0;
 }

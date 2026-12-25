@@ -23,6 +23,7 @@
  *                        line gives none
  *   FFXICexi             "off", "items" or "full": a CatsEyeXI-style
  *                        server's custom ids (--cexi)
+ *   FFXILanguage         "en" or "ja": the game's text (--language)
  *
  * What the player saved (signin.cfg, settings.reg) and the command line
  * win over these. The UWP app gives the same keys from its xbox.cfg

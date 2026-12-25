@@ -146,8 +146,11 @@ def luajit(env):
 def addon_objects(env, sdl_inc):
     """The addon host and the libraries it links, as build.py's addon_objects."""
     run(env, [sys.executable, 'tools/embed_lua.py'])
-    names = sorted(os.listdir(build.ADDON_DIR))
-    sources = ['host/addons/' + f for f in names if f.endswith('.c') or f.endswith('.cpp')] + ['generated/addons_lua.c']
+    names = ['addons/' + f for f in sorted(os.listdir(build.ADDON_DIR))]
+    names += ['mods/' + f for f in sorted(os.listdir(build.MOD_DIR))]
+    sources = ['host/' + f for f in names
+               if f.endswith('.c') or f.endswith('.cpp')]
+    sources += ['generated/addons_lua.c']
     inc = gnu(build.ADDON_INCLUDES)
     objs = compile_stale(env, sources, OBJ + '/addons', inc + sdl_inc + gnu(build.HOST_INCLUDES) + ['-I', 'runtime/portable'])
     objs += compile_stale(env, build.IMGUI, OBJ + '/imgui', inc)

@@ -1272,10 +1272,11 @@ end
 -- get_info(): the packet- and clock-derived parts of windower.ffxi.get_info()
 function wev.get_info()
     local c = clock_info()
+    local ja = xi and xi.res and xi.res.default_lang() == 1
     return {
         logged_in = S.logged_in, zone = S.zone, mog_house = S.mog_house or false, weather = S.weather or 0,
         day = c.day, moon = c.moon, moon_phase = c.moon_phase, time = c.time,
-        language = 'English',
+        language = ja and 'Japanese' or 'English',
     }
 end
 wev.get_info_extra = wev.get_info

@@ -171,17 +171,17 @@ static void test_world_target(void)
 	surf = rd32(g_out);
 	/* One zone batch, then more character batches on a scratch target. */
 	clear(0xffffffff);
-	d3d8_world_scene(view, proj, vp, 1);
+	d3d8_world_scene(view, proj, vp, 1, NULL);
 	call(g_dev, D_SetRenderTarget, 2, surf, g_ds);
 	clear(0);
-	d3d8_world_scene(view, proj, vp, 0);
-	d3d8_world_scene(view, proj, vp, 0);
+	d3d8_world_scene(view, proj, vp, 0, NULL);
+	d3d8_world_scene(view, proj, vp, 0, NULL);
 	call(g_dev, D_SetRenderTarget, 2, g_bb, g_ds);
 	call(g_dev, D_Present, 4, 0, 0, 0, 0);
 
 	gfx_fx_set("scene_veil", 0);
 	clear(0xffffffff);
-	d3d8_world_scene(view, proj, vp, 1);
+	d3d8_world_scene(view, proj, vp, 1, NULL);
 	call(g_dev, D_Present, 4, 0, 0, 0, 0);
 	CHECK(pixel(16, 16) == 0, "veil missed the zone: %06x", pixel(16, 16));
 	gfx_fx_set("scene_veil", veil);

@@ -1,0 +1,7 @@
+{
+  "name": "minimap",
+  "title": "Minimap",
+  "version": "1.0",
+  "platforms": ["*"],
+  "default": "off"
+}

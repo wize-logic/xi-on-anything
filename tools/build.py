@@ -482,6 +482,7 @@ HOST_LIBS = ['synchronization.lib', 'ws2_32.lib', 'advapi32.lib', 'bcrypt.lib', 
 # LuaJIT (built by its own msvcbuild.bat in a copy of its tree), Dear ImGui,
 # LuaSocket (Winsock back end) and LuaFileSystem.
 ADDON_DIR = os.path.join(ROOT, 'host', 'addons')
+MOD_DIR = os.path.join(ROOT, 'host', 'mods')  # the mods ride on the addon host
 IMGUI = ['third_party\\imgui\\' + f for f in ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp',
                                                 'imgui_demo.cpp')] + ['third_party\\imgui\\misc\\cpp\\imgui_stdlib.cpp']
 LUASOCKET = ['third_party\\luasocket\\src\\' + f for f in ('luasocket.c', 'timeout.c', 'buffer.c', 'io.c', 'auxiliar.c',
@@ -545,9 +546,11 @@ def addon_objects(env, cflags, objdir, uwp=False):
     """The addon host's objects and LuaJIT's library, compiled with the host's C flags (C++: the same
     runtime, C++17)."""
     run([sys.executable, 'tools/embed_lua.py'])
-    names = sorted(os.listdir(ADDON_DIR))
-    c = ['host\\addons\\' + f for f in names if f.endswith('.c')] + ['generated\\addons_lua.c']
-    cpp = ['host\\addons\\' + f for f in names if f.endswith('.cpp')]
+    names = ['addons\\' + f for f in sorted(os.listdir(ADDON_DIR))]
+    names += ['mods\\' + f for f in sorted(os.listdir(MOD_DIR))]
+    c = ['host\\' + f for f in names if f.endswith('.c')]
+    c += ['generated\\addons_lua.c']
+    cpp = ['host\\' + f for f in names if f.endswith('.cpp')]
     sdl_inc = ['/I', os.path.join(SDL3, 'include')]
     cxx = [f for f in cflags if f != '/std:c11'] + ['/std:c++17', '/EHsc', '/Zc:__cplusplus']
     objs = compile_stale(env, c, objdir + '\\addons', ADDON_INCLUDES + sdl_inc + HOST_INCLUDES + ['/I', 'runtime\\portable'], cflags)

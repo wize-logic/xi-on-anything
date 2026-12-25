@@ -59,6 +59,11 @@ pub fn host64_build(game_path: &Path) -> Result<Option<String>, String> {
     Ok(builds().into_iter().find(|b| b.sha256 == sha).map(|b| b.date))
 }
 
+/// Whether host64 knows a build of game version `version`.
+pub fn knows(version: &str) -> bool {
+    builds().iter().any(|b| b.version == version)
+}
+
 /// The newest build label host64 knows.
 pub fn newest_build() -> Option<String> {
     builds().into_iter().map(|b| b.date).max()

@@ -25,6 +25,7 @@
 #include "../../runtime/portable/winapi/input.h"
 #include "../../runtime/portable/winapi/user32.h"
 #include "../modern.h"
+#include "../mods/mods.h"
 #include "chat.h"
 #include "events.h"
 #include "keys.h"
@@ -413,20 +414,43 @@ static void scale_for(int ww, int wh)
 	g_sy = wh > 0 && bh ? (float)bh / (float)wh : 1.0f;
 }
 
-/*
- * Pass the mouse to ImGui and the addons. Returns 1 to keep it from the game.
- */
-static int mouse(int msg, float px, float py, int delta)
+/* A point in window coordinates, in the addons' pixels. */
+static void ui_point(float px, float py, float sx, float sy, float *x, float *y)
 {
-	int x = (int)(px * g_sx), y = (int)(py * g_sy);
+	*x = px * sx, *y = py * sy;
 	float vx = px, vy = py;
 	if (user32_view_point(
 		    &vx,
 		    &vy)) /* iOS safe area: vx, vy become back buffer pixels */
 	{
 		float s = xi_ui_scale();
-		x = (int)(vx / s), y = (int)(vy / s);
+		*x = vx / s, *y = vy / s;
 	}
+}
+
+static void to_ui(float px, float py, float *x, float *y)
+{
+	ui_point(px, py, g_sx, g_sy, x, y);
+}
+
+void xi_window_to_ui(float px, float py, int ww, int wh, float *x, float *y)
+{
+	uint32_t bw = 0, bh = 0;
+
+	xi_ui_size(&bw, &bh);
+	ui_point(px, py, ww > 0 && bw ? (float)bw / (float)ww : 1.0f,
+		 wh > 0 && bh ? (float)bh / (float)wh : 1.0f, x, y);
+}
+
+/*
+ * Pass the mouse to ImGui and the addons. Returns 1 to keep it from the game.
+ */
+static int mouse(int msg, float px, float py, int delta)
+{
+	float fx, fy;
+
+	to_ui(px, py, &fx, &fy);
+	int x = (int)fx, y = (int)fy;
 	int taken = layer_mouse(msg, x, y, delta);
 	struct xi_event e;
 	memset(&e, 0, sizeof e);
@@ -437,6 +461,32 @@ static int mouse(int msg, float px, float py, int delta)
 	return taken || e.blocked || e.handled;
 }
 
+/*
+ * The left button and its drags go to the mods first (host/mods), as one
+ * finger. A press a mod took stays the mod's until it is released.
+ */
+static int mods_mouse(const SDL_Event *e)
+{
+	enum { MOUSE_ID = 100 };
+	float x, y;
+
+	if (e->type == SDL_EVENT_MOUSE_MOTION) {
+		if (!(e->motion.state & SDL_BUTTON_LMASK))
+			return 0;
+		to_ui(e->motion.x, e->motion.y, &x, &y);
+		return mods_pointer(MOUSE_ID, MOD_MOVE, x, y);
+	}
+	if ((e->type != SDL_EVENT_MOUSE_BUTTON_DOWN &&
+	     e->type != SDL_EVENT_MOUSE_BUTTON_UP) ||
+	    e->button.button != SDL_BUTTON_LEFT)
+		return 0;
+	to_ui(e->button.x, e->button.y, &x, &y);
+	return mods_pointer(MOUSE_ID,
+			    e->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? MOD_DOWN :
+								     MOD_UP,
+			    x, y);
+}
+
 /* A press the overlay took stays the overlay's until it is released. */
 static uint8_t g_mouse_taken;
 
@@ -444,6 +494,8 @@ static int hook(const void *ev, int ww, int wh)
 {
 	const SDL_Event *e = (const SDL_Event *)ev;
 	scale_for(ww, wh);
+	if (mods_mouse(e))
+		return 1;
 	switch (e->type) {
 	case SDL_EVENT_MOUSE_MOTION:
 		mouse(0x200, e->motion.x, e->motion.y, 0);
@@ -479,6 +531,10 @@ static int hook(const void *ev, int ww, int wh)
 		int taken = layer_key((uint32_t)e->key.scancode, down, dik);
 		int game_taken = 0;
 
+		/* Escape closes a mod's sheet before the game sees it */
+		if (!taken && down && !e->key.repeat &&
+		    e->key.scancode == SDL_SCANCODE_ESCAPE && mods_escape())
+			taken = 1;
 		if ((!down || !taken) && user32_game_event_hook)
 			game_taken = user32_game_event_hook(e);
 		if (game_taken)

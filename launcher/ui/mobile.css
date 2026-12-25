@@ -15,8 +15,8 @@
   --green: #5fd38d;
   --amber: #febc2e;
   --red: #ff6b6b;
-  --sans: system-ui, Roboto, "Segoe UI", sans-serif;
-  --serif: "Cormorant Garamond", Georgia, serif;
+  --sans: system-ui, Roboto, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Noto Sans JP", sans-serif;
+  --serif: "Cormorant Garamond", Georgia, "Hiragino Mincho ProN", "Noto Serif CJK JP", serif;
   --mono: "JetBrains Mono", ui-monospace, monospace;
   /* iOS: the WebView runs under the status bar, the island and the home bar (viewport-fit=cover), and
      env() says how far; Android draws its own bars around it, and env() is 0 there */
@@ -281,7 +281,7 @@ label.field { margin-top: 10px; }
 .icon.small { width: 34px; height: 34px; border-radius: 17px; font-size: 16px; }
 .icon.small:disabled { opacity: 0.3; }
 #folder-list { max-height: 45vh; overflow-y: auto; }
-[data-act="add-dats"] { margin-top: 8px; }
+[data-act="add-dats"], .wz-body > .language { margin-top: 8px; }
 
 /* Addons: kinds, what to show, each addon's line */
 .count { display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px; background: var(--raised); color: var(--soft); font-size: 11px; line-height: 18px; text-align: center; }
@@ -403,7 +403,7 @@ button:active:not(:disabled) { transform: scale(.97); }
   background: rgba(0, 0, 0, 0.55); animation: fade .15s ease-out; }
 .ask-card { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px;
   max-height: 100%; overflow-y: auto; }
-.ask-card p { margin: 0 0 16px; color: var(--text); line-height: 1.45; }
+.ask-card p { margin: 0 0 16px; white-space: pre-line; color: var(--text); line-height: 1.45; }
 .ask-actions { display: flex; gap: 10px; }
 .ask-actions button { flex: 1; height: 46px; border-radius: 12px; font-weight: 600; }
 .ask-actions .danger { background: rgba(255, 107, 107, 0.16); color: var(--red); }

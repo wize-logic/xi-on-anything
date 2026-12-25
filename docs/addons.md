@@ -27,6 +27,9 @@ windows, text and images over the game's frame.
   Skip the `injected=true` copies, or put the addon's line after LuAshitacast's.
 - Addons that patch the game's code (instantchat, macrofix, fastswap and the like) work through
   translated variants of the patched functions, chosen while the addon's bytes are in place.
+- **Chinese, Japanese and Korean text** works in any font: characters a font lacks come from the
+  system's own CJK fonts, the player's language first. To use another font, or on a system with
+  none, put one in `fonts/` in the data folder as `cjk.ttf`, `cjk.otf` or `cjk.ttc`.
 - **Native plugins** (Ashita and Windower DLLs) don't run: they're 32-bit Windows code. Some have
   native ports as mods ([mods.md](mods.md)): Windower's Timers is `mods/timers`, so addons that
   send `timers create` and `timers delete` work.
@@ -46,6 +49,7 @@ windows, text and images over the game's frame.
 | Commands, scripts, aliases | `host/svc/cmd.c`; the addon host's own (`/addon`, `//lua`, `//config`) in `host/addons/addon_cmd.c` |
 | Input, binds; the overlay takes input first as its layer | `host/svc/keys.c` (+ `user32_event_hook` in user32.c) |
 | Overlay: ImGui, text objects, primitives, textures | `host/addons/gui.cpp`, drawn as the "addons" layer of `host/svc/overlay.c` (+ `GfxDraw.scissor`) |
+| CJK glyphs for the addons' fonts | `host/addons/cjk.cpp` |
 | Ashita's ImGui manager for Lua | `host/addons/gui_lua.cpp`, `tools/addons/gen_imgui_lua.py` |
 | Native `xi.*` | `host/addons/lua_xi.c` |
 | Runtime every state starts with | `host/addons/lua/xi.lua` |

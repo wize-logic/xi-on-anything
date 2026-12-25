@@ -24,7 +24,8 @@ src-tauri/    the Tauri app (Rust): config.rs, game.rs (runs host64), provider.r
               gamefiles/: installs FINAL FANTASY XI from Square Enix's installer
               (FFXIFullSetup_US.part1-5, a copy or downloaded): its own RAR5, cabinet and MSI readers
 provider/     xi_provider.h, the provider's C header
-ui/           the launcher's window (HTML/JS/CSS); provider.js mounts the provider's window code
+ui/           the launcher's window (HTML/JS/CSS); provider.js mounts the provider's window code;
+              i18n.js translates the page, with a catalog per language in lang/
 resources/    ffxi.reg, the base registry handed to host64 (a copy of xi-on-anything's)
 docs/         provider.md, the provider contract
 ```

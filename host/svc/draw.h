@@ -32,12 +32,34 @@ void draw_run(uint32_t w, uint32_t h);
 
 /* Colours are 0xAARRGGBB. */
 void draw_rect(float x0, float y0, float x1, float y1, uint32_t argb);
+struct draw_vert {
+	float x, y, u, v; /* u, v: the place on the image, 0 to 1 */
+	uint32_t argb;
+};
+/* n vertices, three a triangle, with an image or plain (0). */
+void draw_triangles(uint32_t image, const struct draw_vert *v, uint32_t n);
+/*
+ * Pixels per point of the window, for drawing w pixels wide: 1 on a
+ * desktop at 100%, 2 or 3 on a phone. Sizes in points read the same
+ * everywhere.
+ */
+float draw_points(uint32_t w);
 /* Text at size pixels. Returns its width. */
 float draw_text(float x, float y, float size, uint32_t argb, const char *utf8);
 float draw_text_width(float size, const char *utf8);
+/* The same in bold italic. */
+float draw_text_bi(float x, float y, float size, uint32_t argb,
+		   const char *utf8);
+float draw_text_bi_width(float size, const char *utf8);
 
 /* A PNG file, loaded once. 0 if it cannot be read. */
 uint32_t draw_image_load(const char *path);
+/*
+ * An image from w x h R, G, B, A bytes, rows top down. The mod frees it with
+ * draw_image_free. 0 on failure.
+ */
+uint32_t draw_image_new(const uint8_t *rgba, int w, int h);
+void draw_image_free(uint32_t image);
 void draw_image(uint32_t image, float x0, float y0, float x1, float y1,
 		uint32_t argb);
 

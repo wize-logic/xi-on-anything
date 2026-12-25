@@ -11,6 +11,7 @@
 
 #include "../../runtime/portable/gthread.h"
 #include "../../runtime/runtime.h"
+#include "../frame.h"
 #include "chat.h"
 #include "claims.h"
 #include "cmd.h"

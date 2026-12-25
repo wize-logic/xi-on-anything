@@ -9,7 +9,7 @@
 //   default when its line is absent, and a reset takes the line out. fx.txt and the volumes reach a
 //   running game as well.
 // - launcher.json (src "launcher"): what the launcher passes host64 at Play, such as the graphics
-//   back end (gfx.rs). The phone's page leaves these out.
+//   back end (gfx.rs) and the language. The phone's page shows only the language.
 const IS_WIN = /Windows/.test(navigator.userAgent);
 const SET_MAC = /Mac/.test(navigator.userAgent) && !/Android|iPhone|iPad/.test(navigator.userAgent);
 const SIZES = [[1280, 720], [1366, 768], [1600, 900], [1920, 1080], [2560, 1080], [2560, 1440], [3440, 1440], [3840, 2160]];
@@ -62,6 +62,10 @@ const VOLUME = "For every character. Moving the slider in the game's Config move
 const volume = { type: "range", min: 0, max: 100, step: 1, unset: "Character's" };
 
 const SECTIONS = [
+  { id: "language", title: "Language / 言語", rows: [
+    { src: "launcher", type: "language", key: "language", label: "Language", def: "",
+      hint: "The game's text and this launcher. The game takes it from the next start. Names and messages a server sends stay in the server's language." },
+  ] },
   { id: "display", title: "Display", rows: [
     { key: "window_mode", label: "Window mode", type: "select",
       options: [[1, "Window"], [2, "Borderless window"], [0, "Full screen"], [3, "Borderless full screen"]] },
@@ -225,10 +229,27 @@ function fileValue(r) {
   const x = line === undefined ? r.def : parseFloat(line); // nameplate_scale's "1.2x1.2": its first
   return r.norm ? r.norm(x) : x;
 }
+// The language picker, in Settings and on the welcome screen: the game's (host64 --language) and
+// this window's. `done` runs once it is saved and the page is translated.
+function languageSelect(done) {
+  const sel = document.createElement("select");
+  sel.className = "language";
+  sel.setAttribute("aria-label", "Language");
+  sel.setAttribute("translate", "no");
+  for (const [code, name] of Object.entries(i18n.NAMES)) sel.add(new Option(name, code));
+  sel.value = i18n.lang;
+  sel.addEventListener("change", async () => {
+    cfg.language = sel.value;
+    i18n.set(sel.value);
+    await save();
+    done();
+  });
+  return sel;
+}
 const rowKeys = (r) => r.keys ?? [r.key];
 const rowUnset = (r, v) => r.unset && near(v, r.def); // draw distance, the volumes: the game's own until moved
 function rowChanged(r) {
-  if (r.head || r.type === "quality") return false;
+  if (r.head || r.type === "quality" || r.type === "language") return false;
   if (r.src === "launcher") return fileValue(r) !== r.def;
   if (r.src) return r.type === "fps" ? fileValue(r) !== 60 : r.type === "hidebit" ? fileValue(r) !== 0 : !near(fileValue(r), r.def);
   return rowKeys(r).some((k) => cfg.game[k] !== gameDefaults[k]);

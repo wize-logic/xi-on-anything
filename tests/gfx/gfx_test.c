@@ -1932,6 +1932,9 @@ static void test_scene_effects(void)
 	test_scene_fog();
 	test_scene_bloom();
 	test_scene_rays();
+	/* The effects keep a zone's light for a few frames. */
+	for (int i = 0; i < 4; ++i)
+		gfx_present(NULL);
 	test_scene_shadow();
 	test_scene_no_acne();
 	test_scene_sun_map();

@@ -25,6 +25,12 @@ int xi_exec_script(const char *name, int kind);
 void xi_cmd_frame(void);
 /* Aliases: /alias add /foo /bar. NULL or "" removes one. */
 void xi_alias_set(const char *name, const char *expansion);
+/*
+ * While on, a line the player typed skips aliases and the host's own
+ * commands and goes to the command event first, so a mod taking typed
+ * text (a macro line) gets "/addon ..." as text and nothing runs it.
+ */
+void xi_cmd_typed_text(int on);
 
 /*
  * A command of a mod's own, by its first word without slashes. fn gets the

@@ -1,8 +1,9 @@
 # Options catalog
 
 Every setting the client has, grouped by what it changes rather than where it lives. In game, the
-player-facing ones are under **Config › Advanced** (`host/modern.c`), in nine pages: Display,
-Graphics, Shadows, Lighting, Atmosphere, Water, Interface, Gamepad and Addons. The tree is at the end.
+player-facing ones are under **Config › Advanced** (`host/modern.c`), in ten pages: Display,
+Graphics, Shadows, Lighting, Atmosphere, Water, Interface, HUD, Gamepad and Addons. HUD is there only
+with a mod that fills it. The tree is at the end.
 
 Sources, as the tables abbreviate them:
 
@@ -180,6 +181,7 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 
 | Setting | Menu | CLI | App | Default / range |
 |---|---|---|---|---|
+| Language of the game's text | | `--language en\|ja` | `FFXILanguage` | English / Japanese; next start |
 | Nameplate shape | Interface › [Nameplates] Shape | `--nameplates fix\|off` | `FFXINameplates` | Fixed (4:3) / Stretched; modern.cfg `nameplates` |
 | Nameplate size | Interface › [Nameplates] Size | `--nameplate-scale s\|sxXsy` | `FFXINameplateScale` | 1 (0.5–2 menu, 0.25–4 CLI); modern.cfg `nameplate_scale` |
 | Hide Trust | Interface › [Menus: Content] Trust | | | Show |
@@ -190,10 +192,20 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 | Hide Job Points | Interface › [Menus: Status Pages] Job Points | | | Show |
 | Hide Alter Ego Points | Interface › [Menus: Status Pages] Alter Ego Points | | | Show |
 | Item list rows | Interface › [Menus: Item Lists] Rows | | | 10 (10–30); the `itemrows` mod, mods.cfg `[itemrows] rows`. The Items list and the Mog House's inventory and storage lists, from the next time one opens. Only in game builds with the mod's sites (`mods/itemrows/sites.json`); elsewhere the mod is not built and the row is absent |
+| Auto-target | Interface › [Auto-target] Auto-target, Health, Claim, Swipe | | | Enemies After You / Any / Any / On; the `autotarget` mod, mods.cfg `[autotarget] on`, `health`, `claim`, `swipe`. When the game picks a target for you (the target cursor opening, Tab with nothing to cycle to), it takes the nearest enemy after you: engaged, and unclaimed or claimed by your party. One in front of you or the camera comes before one behind. Health: lowest or highest first. Claim: unclaimed (yellow) or claimed (red) first. With none, the game picks as before. Swipe: on a touch screen a quick sideways swipe targets the nearest thing beside the target on screen, in the camera's view; with nothing there the target stays. Chat: `/autotarget on|off`, `health any|lowest|highest`, `claim any|unclaimed|claimed`, and `left|right` (the swipes, for a key bind). Only in game builds with the mod's sites (`mods/autotarget/sites.json`) |
 | Menu buttons without the PC's light rim on their top and left edges, as on the PS2 (after [portfix](https://github.com/voetre/portfix)) | (fx.txt only), with Graphics › PS2 Accuracy | | fx `fix_button_rims` | 1 PS2; 0 as the PC draws them |
 | High Res Glyphs | Interface › [Text] High Res Glyphs | | | On / Off; modern.cfg `hires_glyphs`, `FFXI_HIRES_GLYPHS=0` for a run. The texture pack's glyph entries: the menu title font (`menu2fon`), the small label font and the nameplate font (`font/font`) as distance fields the shader cuts sharp at any size (Metal, Vulkan; `<hash>_<w>x<h>_sdf.dds`, `_sdfa.dds` premultiplied, made by `tools/make_menu2fon.py --sdf` and `tools/make_font_font.py`), and an 8x title font for the other back ends (`_hr.dds`). Off: the game's own images, or the ordinary pack entries. Takes at once |
 | Addon scale | Interface › [Addons] Addon Scale | | | 1 (0.5–3), apart from UI Scale; modern.cfg `addon_scale`. Addons draw, place and get the mouse in their own pixels, the back buffer's over this (Windower's UI resolution, Ashita's screen size); the overlay scales them up, ImGui's text made at that size |
 | Command key (macOS, iOS) | Interface › [Keyboard] Command Key | | | Command / Ctrl; modern.cfg `cmd_ctrl`. Ctrl: Command is the game's Ctrl on its side (DirectInput and window messages), and a Ctrl bind of an addon fires with it; the overlay's own text fields keep Command. On macOS the menu bar's Command shortcuts (Hide, Close, Minimize, Settings) are off while it is on, all but Quit (Command-Q) |
+
+### HUD
+
+What mods draw over the game. The page is listed only while a mod with rows on it is on.
+
+| Rows | Default |
+|---|---|
+| [Minimap] Minimap, Direction, Markers, Standing Still | On / North Up / All / Show; the `minimap` mod, mods.cfg `[minimap] shown`, `turn`, `dots`, `fade`. The wheel zooms the map, Shift+drag moves it, Shift+wheel sizes it. Chat: `/minimap`, and `/minimap zoom\|size\|opacity [n]`, `reset` |
+| [TParty] Party TP, Target HP % | On / On; the `tparty` mod, mods.cfg `[tparty]` |
 
 ### Gamepad
 
@@ -368,7 +380,11 @@ Config
     │   ├── [Text] .......... High Res Glyphs
     │   ├── [Addons] ........ Addon Scale
     │   ├── [Keyboard] ...... Command Key (macOS, iOS)
-    │   └── [Menus: Item Lists] Rows (the itemrows mod)
+    │   ├── [Menus: Item Lists] Rows (the itemrows mod)
+    │   └── [Auto-target] ... Auto-target, Health, Claim, Swipe (the autotarget mod)
+    ├── HUD (with a mod that fills it)
+    │   ├── [Minimap] ....... Minimap, Direction, Markers, Standing Still (the minimap mod)
+    │   └── [TParty] ........ Party TP, Target HP % (the tparty mod)
     ├── Gamepad (also the game's Gamepad buttons)
     │   ├── [Buttons] ....... Select / Confirm, Cancel, Active Window, Main Menu, Autorun,
     │   │                     Macro Palette (Ctrl), Macro Palette (Alt), Heal / Lock Target,

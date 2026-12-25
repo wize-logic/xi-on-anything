@@ -13,6 +13,15 @@ void gamecore_presence_init(
 /* The viewer folder as the guest sees it ("C:\...\<viewer>"): the root of every path the
  * core hands out (slot 126). */
 void gamecore_set_root(const char *guest_viewer_dir);
+/*
+ * The game's text, as the viewer numbers it (slot 421). Every install has the
+ * files for both. The European numbers (2 and up) are not offered: the game
+ * still accepts them, but their files stopped being updated.
+ */
+enum gamecore_language { GAMECORE_JAPANESE = 0, GAMECORE_ENGLISH = 1 };
+/* English unless set. The game reads it once, so call this before it starts. */
+void gamecore_set_language(enum gamecore_language language);
+enum gamecore_language gamecore_language(void);
 /* A patch.ver (0x120 bytes, encrypted as retail's with no registry key) carrying the client
  * version string, e.g. "30260903_0", for an install that ships none (private-server installs
  * launched without the viewer). 0 if the string does not fit. */

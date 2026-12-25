@@ -30,7 +30,8 @@
  *       writes element icons as U+E000.. (Windower's res text).
  *       UTF8_NO_ICONS (4) drops them.
  *   auto_translate(kind, lang, b2, b3 [, utf8])
- *   file_path(id)        file_relpath(id)                set_default_lang(lang)
+ *   file_path(id)        file_relpath(id)
+ *   default_lang()       set_default_lang(lang)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -672,6 +673,12 @@ static int l_set_default_lang(lua_State *L)
 	return 0;
 }
 
+static int l_default_lang(lua_State *L)
+{
+	lua_pushinteger(L, res_default_lang());
+	return 1;
+}
+
 int xi_res_open(lua_State *L)
 {
 	static const luaL_Reg fns[] = {
@@ -708,6 +715,7 @@ int xi_res_open(lua_State *L)
 		{ "file_path", l_file_path },
 		{ "file_relpath", l_file_relpath },
 		{ "set_default_lang", l_set_default_lang },
+		{ "default_lang", l_default_lang },
 		{ NULL, NULL },
 	};
 	lua_newtable(L);

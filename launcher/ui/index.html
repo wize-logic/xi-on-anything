@@ -28,6 +28,7 @@
       <button id="add-pill" class="pill">Add account</button>
       <button id="addons-pill" class="pill">Addons</button>
       <button id="settings-pill" class="pill" hidden>Settings</button>
+      <button id="game-update-pill" class="pill" title="Update the selected account's game files from PlayOnline" hidden>Update game</button>
       <button id="phone-pill" class="pill" hidden>Phone</button>
       <button id="bug-pill" class="pill">Report a bug</button>
       <button id="exit-pill" class="pill">Exit</button>
@@ -46,7 +47,7 @@
   </aside>
 
   <!-- home: pick an account, as the Mac login screen does -->
-  <main id="home">
+  <main id="home" data-caption="Accounts">
     <div id="avatars" class="avatars"></div>
     <div class="who">
       <span class="acct-name"><span id="acct-label" class="acct-label"></span><button id="acct-edit" class="acct-edit" title="Edit this account" hidden><svg viewBox="0 0 16 16"><path d="M11.2 2.3l2.5 2.5-8.2 8.2-3.1.6.6-3.1z M9.6 3.9l2.5 2.5"/></svg></button></span>
@@ -60,6 +61,7 @@
 
     <div id="acct-panel" class="acct-panel">
       <div id="acct-list" class="acct-list"></div>
+      <div id="welcome-language" hidden>Language<span class="pick"></span></div>
       <div id="acct-foot" class="acct-foot">
         <button type="button" id="acct-add" class="button" title="Add an account" aria-label="Add an account">Add an account</button>
         <button type="button" id="acct-edit-btn" class="button" hidden>Edit</button>
@@ -325,13 +327,13 @@
 
     <!-- the game on an iPhone or iPad (phone.rs) or an Android device (android.rs), built and installed from this computer -->
     <section id="sheet-phone" class="card phone-card" hidden>
-      <div class="card-head"><span class="card-title" id="phone-title">Phone</span><button class="link done">Done</button></div>
+      <div class="card-head"><span class="card-title" id="phone-title" data-caption="Phone">Phone</span><button class="link done">Done</button></div>
       <div id="phone-guide" class="phone-guide">
         <div class="guide-col">
           <h3>iPhone and iPad</h3>
           <ol>
             <li>Get <b>XI-on-Anything.ipa</b> from the latest release at <a href="#" class="ext" data-url="https://github.com/ff-on-anything/xi-on-anything/releases/latest">github.com/ff-on-anything/xi-on-anything/releases/latest</a>.</li>
-            <li>Install <b>Sideloadly</b> (<a href="#" class="ext" data-url="https://sideloadly.io">sideloadly.io</a>) on this computer.</li>
+            <li>Get <b>Sideloadly</b> (<a href="#" class="ext" data-url="https://sideloadly.io">sideloadly.io</a>) on this computer.</li>
             <li>Connect the iPhone, open the .ipa in Sideloadly and sign in with your Apple Account. A free one works, but its apps run for 7 days, then you install again.</li>
             <li>On the iPhone, trust the account in Settings &gt; General &gt; VPN &amp; Device Management. Turn on Developer Mode in Settings &gt; Privacy &amp; Security if it asks.</li>
             <li>Open the app and add your game and signing certificate there.</li>
@@ -384,6 +386,8 @@
 
   </div>
 
+  <script src="i18n.js"></script>
+  <script src="lang/ja.js"></script>
   <script src="theme/glow.js"></script>
   <script src="theme/nav.js"></script>
   <script src="theme/scroll.js"></script>
@@ -392,6 +396,7 @@
   <script src="pad.js"></script>
   <script src="settings-data.js"></script>
   <script src="provider.js"></script>
+  <script src="game-update.js"></script>
   <script src="main.js"></script>
   <script src="bugreport.js"></script>
   <script src="wizard.js"></script>

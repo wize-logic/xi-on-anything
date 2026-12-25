@@ -36,6 +36,7 @@
 #endif
 
 #include "build.h"
+#include "frame.h"
 #include "../runtime/portable/winapi/d3d8.h"
 #include "gfx.h"
 /* -DGFX_QUEUE: characters' buffers and draws use the render queue */
@@ -46,6 +47,9 @@
 #include "gxchars.h"
 #endif
 #include "scene.h"
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_ACTOR_NAME_DRAW)
+#include "uifast_core.h"
+#endif
 
 #if defined(FFXI_SCENE_MGR) && defined(FFXI_SCENE_DEV) &&                 \
 	defined(FFXI_SCENE_LIGHT_FACTOR) && defined(FFXI_SCENE_FOG) &&    \
@@ -960,6 +964,19 @@ static void pick_vp_load(uint32_t mgr)
 uint32_t scene_zone_pick(uint32_t inst, uint32_t model, uint32_t lights,
 			 int moving)
 {
+#ifdef XI_GFX_NULL
+	/*
+	 * The game advances animated and morphing models during the draw.
+	 * For static scenery the walk can stop at the model pick.
+	 */
+	if (frame_sim.active && !gfx_profiling && model && inst &&
+	    !rd32(model + MODEL_ANIM)) {
+		uint32_t kind = rd32(model + MODEL_KIND);
+
+		if (kind == 0 || kind == 1 || kind == 3)
+			return 0;
+	}
+#endif
 	if (!g_on || !model || !inst)
 		return model;
 	if (g_pick_batch != g_batch_no) {
@@ -2386,8 +2403,16 @@ static void flush(void)
 	if (have_chars && cf.nitem)
 		gfx_chars_draw(
 			&cf); /* characters after the zone, as the game does */
-	if (total || (have_chars && cf.nitem))
-		d3d8_world_scene(f_view, f_proj, vp, total);
+	/* the effects' scene: the game's draws in view */
+	if (total && g_npicks) {
+		float zone_fog[5];
+
+		memcpy(zone_fog, g_inst[0].fog, 8);
+		memcpy(zone_fog + 2, g_inst[0].fog_col, 12);
+		d3d8_world_scene(f_view, f_proj, vp, total, zone_fog);
+	} else if (total || (have_chars && cf.nitem)) {
+		d3d8_world_scene(f_view, f_proj, vp, total, NULL);
+	}
 	++g_count.flushes;
 done:
 	/*
@@ -3623,6 +3648,77 @@ static void self_shadow(uint32_t model)
 }
 #endif
 
+#if defined(XI_GFX_NULL) && FFXI_GEOMETRY_LAYOUT == 1 && \
+	defined(FFXI_CHARS_B_PRIMS)
+#define HAVE_NULL_MESH 1
+/*
+ * The null device never reads skinned vertices. The game still uses
+ * the model's skin flag for the next pose and its primitive count to
+ * decide which actors to draw in a crowd.
+ */
+static int mesh_draw_null(Guest *g)
+{
+	uint32_t handle = rd32(g->ecx + 8);
+	uint32_t mgr = rd32(FFXI_SCENE_RES_MGR + RD);
+	uint32_t model = rt_arg(g, 1);
+	uint32_t prims = FFXI_CHARS_B_PRIMS + RD;
+	uint32_t res, buf, cmd, n, count = 0, list = 0, strip = 0;
+	struct char_op local[64], *ops;
+	uint8_t env, dbt, cls8;
+	int hidden = 0, mirror;
+
+	if (!mgr || !handle || !model || rd32(FFXI_GEOMETRY_CALLBACK + RD) ||
+	    d3d8_disint_capturing(rd32(FFXI_SCENE_PALETTE + RD)))
+		return 0;
+	res = guest_thiscall(FFXI_SCENE_RES_GET + RD, mgr, 1, &handle);
+	if (!res)
+		return 0;
+	buf = rd32(res + 0x5e);
+	cmd = rd32(res + 0x36);
+	mirror = rd8(res + 0x34) & 1;
+	if (!buf || !cmd || !rd8(buf + 0x68) || !rd32(buf + 0x40) ||
+	    !rd32(buf + 0x4c) || !rd32(buf + 0x44) || !rd32(buf + 0x48) ||
+	    (mirror && (!rd32(buf + 0x50) || !rd32(buf + 0x54))))
+		return 0;
+	if (!char_plan_compile(cmd, local, 64, &ops, &n, &env, &dbt))
+		return 0;
+	/* Let the game resolve each texture on first use. */
+	for (uint32_t i = 0; i < n; ++i) {
+		if (ops[i].kind == CHAR_OP_TEX && !ops[i].tex_done) {
+			if (ops != local)
+				free(ops);
+			return 0;
+		}
+	}
+	hide_set(model, rd8(res + 0x33));
+	cls8 = rd8(buf + 0x69);
+	for (uint32_t i = 0; i < n; ++i) {
+		const struct char_op *op = &ops[i];
+
+		if (op->kind == CHAR_OP_MAT) {
+			uint32_t cls = (cls8 && op->cls8) ? 8 : op->cls;
+
+			hidden = rd8(model + 0xa8 + cls);
+		} else if (op->kind == CHAR_OP_DRAW) {
+			if (!hidden)
+				count += op->b;
+			if (op->prim == GFX_TRIANGLELIST)
+				list += op->nidx;
+			else
+				strip += op->nidx;
+		}
+	}
+	if (ops != local)
+		free(ops);
+	wr32(prims, rd32(prims) + count * (1 + mirror));
+	wr8(model + 0xb8, 1);
+	wr32(rt_arg(g, 4), list);
+	wr32(rt_arg(g, 5), strip);
+	rt_return(g, 0, 0x18);
+	return 1;
+}
+#endif
+
 #ifdef FFXI_WII
 static void mesh_draw_body(Guest *g);
 
@@ -3680,6 +3776,11 @@ static void mesh_draw_body(Guest *g)
 #else
 static void mesh_draw(Guest *g)
 {
+#ifdef HAVE_NULL_MESH
+	if (frame_sim.active && !gfx_profiling && !g_chars_off &&
+	    mesh_draw_null(g))
+		return;
+#endif
 	if ((!g_on && !g_chars_only) || g_flushing || g_chars_off) {
 		RT_NEXT(mesh_draw, mesh_draw, g);
 #endif
@@ -4066,6 +4167,167 @@ static void chars_only_frame(void)
 #endif /* characters */
 #ifdef HAVE_SCENE
 
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_ACTOR_NAME_DRAW)
+/*
+ * A name lookup can change the actor's tint and visibility. Keep both
+ * lookups, the position test and the world transform of the last label.
+ * Let the game handle name filters and special actor types.
+ */
+static void actor_name_draw_null(Guest *g)
+{
+	uint32_t actor = g->ecx, vt = rd32(actor), ent = rd32(actor + 0x70);
+	uint32_t pos = g_scratch, args[] = { pos, pos + 16, pos + 20 };
+	uint32_t kind = rd32(actor + 0xa4), dev = rd32(FFXI_SCENE_DEV + RD);
+	uint32_t matrix[16], xyz[3];
+	int visible;
+
+	if (!frame_sim.active || gfx_profiling || !pos || !dev || !ent ||
+	    vt != FFXI_SCENE_SKELETON_VTABLE + RD ||
+	    rd8(FFXI_SCENE_NAME_HIDE + RD) ||
+	    rd8(FFXI_SCENE_NAME_FILTER + RD) || (rd8(actor + 0x8ac) & 1) ||
+	    (rd8(ent + 0x128) & 8) || (kind >= 1 && kind <= 4) ||
+	    kind == 0x54 ||
+	    (rd16(ent + 0xfc) >= 0xb22 && rd16(ent + 0xfc) <= 0xb31)) {
+		rt_orig_actor_name_draw(g);
+		return;
+	}
+	memset(GUEST_PTR(pos), 0, 12);
+	wrf32(pos + 12, 1.0f);
+	visible = guest_thiscall(rd32(vt + 0x278), actor, 3, args) & 0xff;
+	if (visible)
+		wr32(actor + 0x88, rd32(actor + 0x88) & ~0x400u);
+	guest_thiscall(rd32(vt + 0xcc), actor, 0, NULL);
+	if (visible) {
+		guest_thiscall(rd32(vt + 0xd0), actor, 0, NULL);
+		if (!rd16(actor + 0xb2)) {
+			memcpy(xyz, GUEST_PTR(pos), sizeof(xyz));
+			n2_matrix(matrix, xyz);
+			memcpy(GUEST_PTR(pos), matrix, sizeof(matrix));
+			guest_thiscall(FFXI_SCENE_TRANSFORM + RD, dev, 2,
+				       (uint32_t[]){ 0x100, pos });
+		}
+	}
+	rt_return(g, 0, 0);
+}
+#endif
+
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_EFFECT_DRAW)
+/* Let the game create and register each state block on first use. */
+static int effect_state_ready(uint32_t addr)
+{
+	uint32_t token = rd32(addr + RD);
+
+	return token && token != UINT32_MAX;
+}
+
+static int effect_supported(uint32_t obj, uint32_t draw)
+{
+	uint32_t parent = rd32(obj + 0xfc);
+	uint32_t link = rd32(obj + 0x100);
+
+	/* A detached effect can accumulate its transform across draws. */
+	if (rd32(obj + 0x108) &&
+	    (!(link || parent) || !rd32(link ? link : parent)))
+		return 0;
+	if (draw == FFXI_SCENE_EFFECT_MODEL + RD)
+		return rd8(obj + 0x179) && parent && rd32(parent) &&
+		       !(rd8(rd32(parent) + 0xde) & 0x80) &&
+		       effect_state_ready(FFXI_SCENE_MODEL_STATES);
+	if (draw == FFXI_SCENE_EFFECT_SPRITE + RD)
+		return effect_state_ready(rd32(obj + 0x10c) & 0x10000000 ?
+						  FFXI_SCENE_SPRITE_ADD_STATES :
+						  FFXI_SCENE_SPRITE_STATES);
+	return draw == FFXI_SCENE_EFFECT_LIGHT + RD;
+}
+
+/* The map counts the primitives of effect models that pass its box test. */
+static uint32_t effect_model_null(uint32_t model, uint32_t world)
+{
+	uint32_t mgr = rd32(FFXI_SCENE_MGR + RD), mat = g_scratch;
+	uint32_t groups = rd32(model + MODEL_GROUPS), count = 0;
+	int32_t n = rd32(model + MODEL_NGROUPS);
+
+	guest_call(FFXI_SCENE_MATRIX_MUL + RD, 3,
+		   (uint32_t[]){ mat, world, mgr + 0x38e5c });
+	if (guest_thiscall(FFXI_HOOK_CULL_TEST2 + RD, mgr, 2,
+			   (uint32_t[]){ mat, model + 0x70 }))
+		return world;
+	for (int i = 0; groups && i < n; ++i) {
+		uint32_t group = groups + i * 0x24;
+		uint32_t sub = rd32(group + 4);
+		int32_t nsub = rd32(group);
+
+		for (int j = 0; j < nsub; ++j, sub += 0xc0) {
+			if (rd32(sub + SUB_VB))
+				count += rd32(sub + SUB_PRIMS);
+		}
+	}
+	wr32(mgr + 0x38d48, rd32(mgr + 0x38d48) + count);
+	memcpy(GUEST_PTR(mat), GUEST_PTR(world), 64);
+	for (unsigned int i = 0; i < 16; i += 4)
+		wrf32(mat + 0x30 + i,
+		      rdf32(world + 0x30 + i) + rdf32(model + 0xe0 + i));
+	return mat;
+}
+
+/*
+ * The ordering table mixes light updates, sprites and models. Leave the
+ * queue intact. Keep each element's color and matrix, and run light
+ * callbacks in order so the game can reuse their handles.
+ */
+static int effect_null(uint32_t obj)
+{
+	uint32_t vt = rd32(obj), draw = rd32(vt + 0x48);
+	uint32_t mgr = rd32(FFXI_SCENE_EFFECT_MANAGER + RD);
+	uint32_t blend = rd8(obj + 0x16c), res = rd32(obj + 0x104);
+	uint32_t world = obj + 0xa0, dev;
+	uint32_t args[] = { FFXI_SCENE_EFFECT_COLOR + RD, 0 };
+	float scale;
+
+	if (!mgr || !rd32(FFXI_SCENE_MGR + RD) || !g_scratch ||
+	    (blend != 0x44 && blend != 0x48) ||
+	    rd32(vt + 0x4c) != FFXI_SCENE_EFFECT_EMPTY + RD ||
+	    !effect_state_ready(FFXI_SCENE_EFFECT_STATES) ||
+	    !effect_supported(obj, draw))
+		return 0;
+	dev = rd32(mgr + 0xdc8);
+	if (!dev)
+		return 0;
+	scale = rdf32(obj + 0x138) * rdf32(obj + 0x134);
+	memcpy(&args[1], &scale, sizeof(scale));
+	guest_thiscall(FFXI_SCENE_EFFECT_TINT + RD, obj + 0xf8, 2, args);
+	if (rd8(obj + 0x17a))
+		return 1;
+	guest_thiscall(FFXI_SCENE_EFFECT_MATRIX + RD, obj, 0, NULL);
+	if (draw == FFXI_SCENE_EFFECT_LIGHT + RD) {
+		guest_thiscall(draw, obj, 0, NULL);
+	} else if (draw == FFXI_SCENE_EFFECT_MODEL + RD) {
+		if (res)
+			world = effect_model_null(res, world);
+	} else if (res && rd32(res)) {
+		uint32_t sprite = rd32(res);
+
+		/* The sprite draw wraps its animation frame. */
+		if (rd32(sprite + 0x3c) &&
+		    rd16(obj + 0x170) >= (int16_t)rd16(sprite + 0x32))
+			wr16(obj + 0x170, 0);
+	}
+	guest_thiscall(FFXI_SCENE_TRANSFORM + RD, dev, 2,
+		       (uint32_t[]){ 0x100, world });
+	guest_thiscall(FFXI_SCENE_EFFECT_RESTORE + RD, obj, 1,
+		       (uint32_t[]){ 0xffff });
+	return 1;
+}
+
+static void effect_draw_null(Guest *g)
+{
+	if (frame_sim.active && !gfx_profiling && effect_null(g->ecx))
+		rt_return(g, 0, 0);
+	else
+		rt_orig_effect_draw(g);
+}
+#endif
+
 #ifdef FFXI_HOOK_FX_DRAW
 extern GuestFn rt_hook_fx_draw;
 /*
@@ -4155,6 +4417,14 @@ void scene_setup(void)
 	}
 #endif
 #ifdef HAVE_SCENE
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_ACTOR_NAME_DRAW)
+	if (!g_log && !getenv("FFXI_NAME2_DRY"))
+		rt_wrap_actor_name_draw = actor_name_draw_null;
+#endif
+#if defined(XI_GFX_NULL) && defined(FFXI_WRAP_EFFECT_DRAW)
+	if (!g_log)
+		rt_wrap_effect_draw = effect_draw_null;
+#endif
 #ifdef FFXI_HOOK_FX_DRAW
 	if (g_log)
 		RT_HOOK(fx_draw, RT_ORDER_NORMAL, fx_draw);

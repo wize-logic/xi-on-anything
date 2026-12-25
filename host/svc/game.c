@@ -53,6 +53,15 @@
  * - SetTarget (Ashita, 4 hits, use 0): 0x1007A617. The call at +0x16 goes
  *   to 0x10157B40, thiscall on [0x1057876C] (target_t*) with
  *   (entity_t*, 1, 0).
+ * - language (ours): on 2026-12-03, 0x1025CC90 +2 = 0x10457BD8 -> the
+ *   client's config object. +8 is its text language.
+ * - zone maps (ours, read on 2026-11-02). The table: 0x101F8A40 +28 =
+ *   0x103832B8. The file id switch at 0x101F9C16 holds the blank map
+ *   (+15) and the group bases (+28, +41, +54). The key item switch at
+ *   0x101F8ABE holds its bases at +27, +36 and +45. The floor function is
+ *   at 0x101827A0. The code at 0x101F8CA2 reads the scene manager global
+ *   (+2) and the zone's offset in the character block (+34). The map
+ *   screen calls its key item check at 0x101FB338 +17.
  *
  * The function-shaped ones (job levels, known spells and abilities, master
  * flags) are decoded from their instruction bytes, which hold the offsets
@@ -90,6 +99,7 @@
 #include "xi.h"
 
 #ifndef XI_GAME_NO_GUEST_CALL
+#include "build.h"
 #include "gthread.h"
 #endif
 
@@ -226,6 +236,27 @@ static const pattern_def patterns[XI_P_COUNT] = {
 	[XI_P_SET_TARGET] = { "target.settarget",
 			      "8B0D????????83C40885C974??85C074??6A006A0150E8",
 			      0, 0, RD_MATCH },
+	[XI_P_LANGUAGE] = { "language",
+			    "8B0D????????8A51188B410884D2790F83F802740583F8037505B80100000050E8",
+			    2, 0, RD_U32 },
+	[XI_P_MAP_TABLE] = { "map.table",
+			     "8A0D????????5333C05684C95774??8A5424188B7424148B7C2410B9????????84D274078A5903",
+			     28, 0, RD_U32 },
+	[XI_P_MAP_FILE] = { "map.file",
+			    "83E10F83E90074??4974??4974??B8????????C30FBF80????????05????????C30FBF80????????05????????C30FBF80????????05????????C3",
+			    0, 0, RD_MATCH },
+	[XI_P_MAP_KEY_ITEM] = { "map.keyitem",
+				"25F000000074??83F81074??83F82074??B8????????C30FBEC105????????C30FBEC105????????C30FBEC105????????C3",
+				0, 0, RD_MATCH },
+	[XI_P_MAP_FLOOR] = { "map.floor",
+			     "8B542408568D4424108BF18B4C2410508B44240C68000020415152508BCEE8????????84C0750633C05EC20C008D8E????????E8",
+			     0, 0, RD_MATCH },
+	[XI_P_MAP_POS] = { "map.pos",
+			   "8B0D????????565057E8????????568D4C240C578D542412515250A1????????8B88????????51E8",
+			   0, 0, RD_MATCH },
+	[XI_P_MAP_OWNED] = { "map.owned",
+			     "3D7F01000075??C686????000001EB??50??????????83C4048886",
+			     0, 0, RD_MATCH },
 };
 
 enum { ST_NEW, ST_OK, ST_MISSING };
@@ -880,6 +911,58 @@ uint32_t xi_game_castbar(void)
 	return p && xi_mapped(p, XI_SIZE_castbar_t) ? p : 0;
 }
 
+/*
+ * The cast bar object lives for the whole session. Its window (+0x08) is
+ * set only while the bar is up. The game tests the same field (2026-12-03
+ * 0x1007b5dd). CastType 0 is magic.
+ */
+int xi_game_casting(float *done)
+{
+	uint32_t c = xi_game_castbar();
+	float max = 0, count = 0;
+
+	if (!c || !xi_game_rd32(c + XI_OFS_castbar_m_pParentMCD) ||
+	    xi_game_rd32(c + XI_OFS_castbar_CastType) != 0)
+		return 0;
+	xi_game_rd(c + XI_OFS_castbar_Max, &max, 4);
+	xi_game_rd(c + XI_OFS_castbar_Count, &count, 4);
+	if (done)
+		*done = max > 0 ? fminf(fmaxf(1 - count / max, 0), 1) : 1;
+	return 1;
+}
+
+/*
+ * The client's text language. The game picks its own string files by this
+ * setting (2026-12-03 0x1025cc90). 2 and 3 are the old German and French
+ * clients, which count as English when +0x18 bit 7 is set.
+ */
+int xi_game_language(void)
+{
+	uint32_t g = xi_game_ptr_value(XI_P_LANGUAGE);
+	uint32_t cfg = g ? xi_game_rd32(g) : 0, lang;
+
+	if (!cfg)
+		return 1;
+	lang = xi_game_rd32(cfg + 8);
+	if ((lang == 2 || lang == 3) && xi_game_rd8(cfg + 0x18) & 0x80)
+		return 1;
+	return lang != 0;
+}
+
+/* The game's own test in /refa all (2026-12-03 0x1007becb). */
+int xi_game_own_trust(uint32_t entity)
+{
+	int32_t me = xi_game_player_index();
+
+	return entity && me >= 0 &&
+	       xi_game_rd16(entity + XI_OFS_entity_TrustOwnerTargetIndex) ==
+		       (uint16_t)me &&
+	       xi_game_rd32(entity + XI_OFS_entity_Render +
+			    XI_OFS_render_Flags3) >>
+			       22 &
+		       1;
+}
+
 int xi_game_party_member_icons(uint32_t member, int16_t out[32])
 {
 	uint32_t p = xi_game_party_icons();
@@ -1196,30 +1279,57 @@ int xi_game_pet(uint32_t *mpp, uint32_t *tp, uint32_t *index)
 
 int xi_game_set_target(uint32_t index)
 {
-#ifdef XI_GAME_NO_GUEST_CALL
-	(void)index;
-	return 0;
-#else
-	uint32_t site = xi_game_ptr_value(XI_P_SET_TARGET), g, rel;
+	return xi_game_set_target_as(index, 1) >= 0;
+}
+
+/*
+ * The target manager SetTarget is called on, and SetTarget itself, both
+ * read from the call site the pattern finds.
+ */
+static int set_target_site(uint32_t *mgr_global, uint32_t *fn)
+{
+	uint32_t site = xi_game_ptr_value(XI_P_SET_TARGET), rel;
 	static const uint8_t op_ecx[] = { 0x8B, 0x0D },
 			     op_call[] = { 0x50, 0xE8 };
-	if (!imm_after(site, 2, op_ecx, 2, &g) ||
+
+	if (!imm_after(site, 2, op_ecx, 2, mgr_global) ||
 	    !imm_after(site, 0x17, op_call, 2, &rel))
 		return 0;
+	*fn = site + 0x1B + rel;
+	return 1;
+}
+
+uint32_t xi_game_target_manager(void)
+{
+	uint32_t g, fn;
+
+	return set_target_site(&g, &fn) ? xi_game_rd32(g) : 0;
+}
+
+int xi_game_set_target_as(uint32_t index, int keep)
+{
+#ifdef XI_GAME_NO_GUEST_CALL
+	(void)index;
+	(void)keep;
+	return -1;
+#else
+	uint32_t g, fn;
+
+	if (!set_target_site(&g, &fn))
+		return -1;
 	/*
 	 * The game's SetTarget takes the entity's actor, not the entity. It
 	 * reads the entity back from the actor's +0x70 (0x10158060 on
 	 * 2025-11-12). An entity out of render range has no actor.
 	 */
-	uint32_t fn = site + 0x1B + rel, target = xi_game_rd32(g),
-		 ent = xi_game_entity(index);
+	uint32_t target = xi_game_rd32(g), ent = xi_game_entity(index);
 	uint32_t actor = ent ? xi_game_rd32(ent + XI_OFS_entity_ActorPointer) :
 			       0;
 	if (target == 0 || actor == 0 || xi_game_rd32(actor + 0x70) != ent)
-		return 0;
-	uint32_t args[3] = { actor, 1, 0 };
-	guest_thiscall(fn, target, 3, args);
-	return 1;
+		return -1;
+	uint32_t args[3] = { actor, keep ? 1u : 0u, 0 };
+
+	return (int)guest_thiscall(fn, target, 3, args);
 #endif
 }
 
@@ -1238,4 +1348,148 @@ int xi_game_login_status(void)
 	if (zoning || pi < 0 || xi_game_entity((uint32_t)pi) == 0)
 		return 1;
 	return 2;
+}
+
+/* --- zone maps ------------------------------------------------------------ */
+
+enum { MAP_ROW = 14, MAP_ROWS_MAX = 4096 };
+
+/*
+ * The key item that shows a row's map, or 0 for none. Row byte +6 is the
+ * item's index in its group. The game gates no map whose index is 0 or
+ * less, or whose group it does not know.
+ */
+static uint32_t map_key(const uint8_t *row)
+{
+	uint32_t sw = xi_game_ptr_value(XI_P_MAP_KEY_ITEM);
+	int8_t n = (int8_t)row[6];
+	uint8_t group = row[4] & 0xF0;
+
+	if (n <= 0 || !sw || group > 0x20)
+		return 0;
+	return xi_game_rd32(sw + (group == 0x20 ? 27 :
+				  group		? 36 :
+						  45)) +
+	       (uint32_t)n;
+}
+
+static uint32_t map_file(const uint8_t *row)
+{
+	uint32_t sw = xi_game_ptr_value(XI_P_MAP_FILE);
+	int16_t idx;
+	uint8_t group = row[4] & 0x0F;
+
+	if (!sw)
+		return 0;
+	if (group > 2)
+		return xi_game_rd32(sw + 15);
+	memcpy(&idx, row + 8, 2);
+	return xi_game_rd32(sw + 54 - 13 * group) + (uint32_t)idx;
+}
+
+static int map_row(uint32_t zone, int floor, struct xi_map *out)
+{
+	uint32_t t = xi_game_ptr_value(XI_P_MAP_TABLE);
+	uint8_t row[MAP_ROW];
+
+	for (int i = 0; t && i < MAP_ROWS_MAX; ++i) {
+		int16_t z;
+
+		if (!xi_game_rd(t + (uint32_t)i * MAP_ROW, row, MAP_ROW) ||
+		    row[5] == 0)
+			return 0;
+		memcpy(&z, row, 2);
+		if (z != (int16_t)zone || (int8_t)row[2] != floor)
+			continue;
+		out->zone = z;
+		out->floor = (int8_t)row[2];
+		out->scale = (uint8_t)abs((int8_t)row[5]);
+		out->file = map_file(row);
+		out->key_item = map_key(row);
+		out->has_pos = row[6] != 0;
+		out->blank =
+			xi_game_rd32(xi_game_ptr_value(XI_P_MAP_FILE) + 15);
+		memcpy(&out->ox, row + 10, 2);
+		memcpy(&out->oy, row + 12, 2);
+		return out->file != 0;
+	}
+	return 0;
+}
+
+int xi_game_map(uint32_t zone, int floor, struct xi_map *out)
+{
+	return map_row(zone, floor, out) || map_row(zone, 0, out);
+}
+
+/* An addon that shows every map writes mov eax, 1 over the call. */
+enum { MAP_OWNED_CALL = 17, OP_CALL = 0xE8 };
+
+int xi_game_map_shown(const struct xi_map *m)
+{
+	uint32_t site = xi_game_ptr_value(XI_P_MAP_OWNED);
+
+	if (!m->key_item || xi_game_key_item(m->key_item) == 1)
+		return 1;
+	return site && xi_game_rd8(site + MAP_OWNED_CALL) != OP_CALL;
+}
+
+int xi_game_floor(float x, float y, float z)
+{
+#ifdef XI_GAME_NO_GUEST_CALL
+	(void)x;
+	(void)y;
+	(void)z;
+	return -1;
+#else
+	uint32_t fn = xi_game_ptr_value(XI_P_MAP_FLOOR);
+	uint32_t pos = xi_game_ptr_value(XI_P_MAP_POS), mgr, args[3];
+
+	if (!fn || !pos)
+		return -1;
+	mgr = xi_game_rd32(xi_game_rd32(pos + 2));
+	if (!mgr)
+		return -1;
+	memcpy(&args[0], &x, 4);
+	memcpy(&args[1], &y, 4);
+	memcpy(&args[2], &z, 4);
+	return (int)guest_thiscall(fn, mgr, 3, args);
+#endif
+}
+
+uint32_t xi_game_map_zone(void)
+{
+	uint32_t pos = xi_game_ptr_value(XI_P_MAP_POS);
+	uint32_t c = pos ? xi_game_rd32(xi_game_rd32(pos + 28)) : 0;
+
+	return c ? xi_game_rd32(c + xi_game_rd32(pos + 34)) : 0;
+}
+
+double xi_game_vana_seconds(void)
+{
+#if !defined(XI_GAME_NO_GUEST_CALL) && defined(FFXI_MODS_GAME_CLOCK)
+	return (double)guest_call(FFXI_MODS_GAME_CLOCK, 0, NULL);
+#else
+	return -1;
+#endif
+}
+
+int xi_game_map_grid(char *out, int cap)
+{
+	int k = 0;
+
+	if (cap <= 0)
+		return 0;
+#if !defined(XI_GAME_NO_GUEST_CALL) && defined(FFXI_MODS_MAP_GRID)
+	if (xi_game_char()) {
+		uint32_t s =
+			guest_call(FFXI_MODS_MAP_GRID, 1, (uint32_t[]){ 0 });
+		uint8_t c;
+
+		while (s && k < cap - 1 && xi_game_rd(s + (uint32_t)k, &c, 1) &&
+		       c)
+			out[k++] = (char)c;
+	}
+#endif
+	out[k] = 0;
+	return k > 0;
 }

@@ -254,10 +254,22 @@ static void s838_signin_state(Guest *g)
 	RETC(3);
 }
 
-/* 421 (0x10018200): region/language; 1 = the US/English client. */
+static enum gamecore_language g_language = GAMECORE_ENGLISH;
+
+void gamecore_set_language(enum gamecore_language language)
+{
+	g_language = language;
+}
+
+enum gamecore_language gamecore_language(void)
+{
+	return g_language;
+}
+
+/* 421 (0x10018200): the language, which picks the game's text files. */
 static void s421_language(Guest *g)
 {
-	RETC(1);
+	RETC(g_language);
 }
 
 /* 460 (0x10044380): a flag only the viewer sets; its value without a viewer. */

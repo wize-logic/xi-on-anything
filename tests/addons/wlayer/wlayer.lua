@@ -107,6 +107,7 @@ end
 -------------------------------------------------------------------------------- events
 
 local seen = {}
+local lastsent
 
 windower.register_event('load', function()
     say('load event')
@@ -134,6 +135,9 @@ windower.register_event('addon command', function(cmd, ...)
         coroutine.close(co)
     elseif cmd == 'send' then
         windower.send_command('wl args a b; wait 0.1; @wl args after; input /echo from input; load timers; setkey enter down')
+    elseif cmd == 'requeue' then
+        lastsent = '/pcmd leave '
+        windower.send_command('@input ' .. lastsent)
     elseif cmd == 'unreg' then
         windower.unregister_event(seen.prerender)
         say('unregistered prerender')
@@ -154,6 +158,11 @@ windower.register_event('incoming text', function(original, modified, mode, modi
 end)
 
 windower.register_event('outgoing text', function(original, modified, blocked)
+    if lastsent then
+        say('input round trip', modified == lastsent)
+        lastsent = nil
+        return true
+    end
     if original:find('/echo swap') then return '/echo swapped' end
 end)
 

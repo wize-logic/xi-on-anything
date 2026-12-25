@@ -414,8 +414,9 @@ static void wrap_chat_add(Guest *g)
 /*
  * The chat manager, found by `mov ecx,[input]; push ..; push ebx; push ebx; mov
  * edx,[ecx]; ...` (+2). In the 2025-12-26 build the input line's object is at
- * +0x7E30 in it. The object holds the text at +0x6C4 and the length at +0x888.
- * The line's state is at +0xF108 (1 while closed).
+ * +0x7E30 in it. The object holds the text at +0x6C4, the length at +0x888 and
+ * the cursor at +0xA58. The line draws from a copy at +0x88C, with its length
+ * at +0xA50. The line's state is at +0xF108 (1 while closed).
  */
 static uint32_t chat_manager(void)
 {
@@ -474,6 +475,11 @@ void xi_chat_set_input(const char *text)
 	memcpy(GUEST_PTR(m + 0x7E30 + 0x6C4), text, n);
 	wr8(m + 0x7E30 + 0x6C4 + (uint32_t)n, 0);
 	wr32(m + 0x7E30 + 0x888, (uint32_t)n);
+	wr32(m + 0x7E30 + 0xA58, (uint32_t)n);
+	/* the copy the line draws from */
+	memcpy(GUEST_PTR(m + 0x7E30 + 0x88C), text, n);
+	wr8(m + 0x7E30 + 0x88C + (uint32_t)n, 0);
+	wr32(m + 0x7E30 + 0xA50, (uint32_t)n);
 }
 
 /* --- setup and frame ------------------------------------------------------ */

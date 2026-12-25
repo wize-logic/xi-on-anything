@@ -41,6 +41,8 @@ void xi_input_on_quit(void (*fn)(void));
  */
 float xi_ui_scale(void);
 void xi_ui_size(uint32_t *w, uint32_t *h);
+/* A point in window coordinates (window ww x wh), in the addons' pixels. */
+void xi_window_to_ui(float px, float py, int ww, int wh, float *x, float *y);
 
 /*
  * Binds in Ashita's /bind or Windower's bind syntax, with key text like

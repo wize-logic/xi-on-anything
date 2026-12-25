@@ -67,6 +67,8 @@ int xi_config_want(int id);
  * scale. Applied between frames, as when Config > Display picks a size.
  */
 void modern_window_size(int w, int h, int menu_w, int menu_h);
+/* The interface's size, in its own pixels. */
+void modern_menu_size(int *w, int *h);
 /* The UI Scale the player picked, from data_dir's modern.cfg. 0 if none. */
 float modern_saved_ui_scale(const char *data_dir);
 
@@ -107,6 +109,13 @@ void modern_set_addons(const ModernAddons *ops);
  * sign-in screen).
  */
 void modern_open_gamepad(void);
+/*
+ * Config > Shadows (58) as the player set it. The host holds the game's
+ * value at Off while the sun's shadows draw; a set while held is kept for
+ * when it lets go. -1 before there is a Config. Game thread.
+ */
+int modern_shadows(void);
+void modern_set_shadows(int v);
 
 /*
  * Tests' hold on Config's rows (/menu). modern_menu_set sets the first row

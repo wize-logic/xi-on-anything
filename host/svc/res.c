@@ -1117,6 +1117,126 @@ uint8_t *res_icon_rgba(const ResIcon *icon)
 	return out;
 }
 
+/* ---- zone maps ---- */
+
+/*
+ * A map file is a list of chunks with 16-byte headers: a name, then a u32
+ * whose low 7 bits are the type and the next 19 the size in 16-byte units.
+ * The image chunk (type 0x20) holds a flag byte, a 16-byte name and a
+ * BITMAPINFOHEADER. Flag 0xA1 is DXT3, rows top down. Flag 0xB1 is 8-bit
+ * with a B, G, R, A palette, rows bottom up. Map alpha is not real alpha,
+ * so it is dropped.
+ */
+enum {
+	MAP_CHUNK_IMAGE = 0x20,
+	MAP_DXT3 = 0xA1,
+	MAP_PALETTE = 0xB1,
+	MAP_HEADER = 0x11 + 40,
+	MAP_MAX = 1024,
+};
+
+static void rgb565(uint16_t c, uint8_t out[3])
+{
+	out[0] = (uint8_t)((c >> 11) * 255 / 31);
+	out[1] = (uint8_t)((c >> 5 & 63) * 255 / 63);
+	out[2] = (uint8_t)((c & 31) * 255 / 31);
+}
+
+static int map_dxt3(const uint8_t *q, size_t n, int w, int h, uint8_t *out)
+{
+	if (memcmp(q, "3TXD", 4) || (w | h) & 3 ||
+	    n < 12 + (size_t)w * (size_t)h)
+		return 0;
+	q += 12;
+	for (int by = 0; by < h; by += 4) {
+		for (int bx = 0; bx < w; bx += 4, q += 16) {
+			uint8_t c[4][3];
+			uint32_t bits = rd32(q + 12);
+
+			rgb565(rd16(q + 8), c[0]);
+			rgb565(rd16(q + 10), c[1]);
+			for (int k = 0; k < 3; ++k) {
+				c[2][k] =
+					(uint8_t)((2 * c[0][k] + c[1][k]) / 3);
+				c[3][k] =
+					(uint8_t)((c[0][k] + 2 * c[1][k]) / 3);
+			}
+			for (int j = 0; j < 16; ++j) {
+				uint8_t *o = out + (((size_t)(by + (j >> 2)) *
+							     (size_t)w +
+						     (size_t)(bx + (j & 3))) *
+						    4);
+
+				memcpy(o, c[bits >> (2 * j) & 3], 3);
+				o[3] = 255;
+			}
+		}
+	}
+	return 1;
+}
+
+static int map_palette(const uint8_t *q, size_t n, int w, int h, uint8_t *out)
+{
+	const uint8_t *pal = q + 4, *px = pal + 1024;
+
+	if (n < 4 + 1024 + (size_t)w * (size_t)h)
+		return 0;
+	for (int y = 0; y < h; ++y) {
+		const uint8_t *row = px + (size_t)(h - 1 - y) * (size_t)w;
+
+		for (int x = 0; x < w; ++x) {
+			const uint8_t *c = pal + row[x] * 4;
+			uint8_t *o =
+				out + ((size_t)y * (size_t)w + (size_t)x) * 4;
+
+			o[0] = c[2];
+			o[1] = c[1];
+			o[2] = c[0];
+			o[3] = 255;
+		}
+	}
+	return 1;
+}
+
+uint8_t *res_map_rgba(uint32_t file_id, int *w, int *h)
+{
+	size_t n = 0, at = 0, size = 0;
+	uint8_t *d = res_file_read(file_id, &n), *out = NULL;
+
+	while (d && at + 16 <= n) {
+		uint32_t packed = rd32(d + at + 4);
+
+		size = (packed >> 7 & 0x7FFFF) * 16;
+		if ((packed & 0x7F) == MAP_CHUNK_IMAGE || !size)
+			break;
+		at += size;
+	}
+	if (d && size >= 16 + MAP_HEADER && size <= n - at &&
+	    (rd32(d + at + 4) & 0x7F) == MAP_CHUNK_IMAGE) {
+		const uint8_t *p = d + at + 16, *body = p + MAP_HEADER;
+		size_t left = size - 16 - MAP_HEADER;
+		int32_t pw = (int32_t)rd32(p + 0x15),
+			ph = (int32_t)rd32(p + 0x19);
+		int ok = 0;
+
+		if (rd32(p + 0x11) == 40 && pw > 0 && ph > 0 && pw <= MAP_MAX &&
+		    ph <= MAP_MAX)
+			out = malloc((size_t)pw * (size_t)ph * 4);
+		if (out && p[0] == MAP_DXT3)
+			ok = map_dxt3(body, left, pw, ph, out);
+		else if (out && p[0] == MAP_PALETTE && rd16(p + 0x1F) == 8)
+			ok = map_palette(body, left, pw, ph, out);
+		if (!ok) {
+			free(out);
+			out = NULL;
+		}
+		*w = pw;
+		*h = ph;
+	}
+	free(d);
+	return out;
+}
+
 /* ---- items ---- */
 
 static const struct {
@@ -2023,4 +2143,9 @@ void res_init(const char *game_dir, const char *const *overlays,
 void res_set_default_lang(int lang)
 {
 	g_default_lang = lang == RES_LANG_JA ? RES_LANG_JA : RES_LANG_EN;
+}
+
+int res_default_lang(void)
+{
+	return g_default_lang;
 }

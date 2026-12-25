@@ -13091,6 +13091,81 @@ typedef struct WorldFx {
 } WorldFx;
 
 /*
+ * The sun's or moon's light as the scene renderer lit the zone. The game's own
+ * draws give it only for some views.
+ */
+struct zone_light {
+	float col[3], amb[3], dir[4]; /* dir[3] 1 with a sun or moon up */
+};
+static struct {
+	struct zone_light l;
+	uint64_t at; /* the frame it is from */
+	/* this frame's lights so far, and how many instances each lit */
+	struct zone_light seen[8];
+	uint32_t count[8], n, best;
+} g_zl;
+
+/*
+ * Counts the lights of one of this frame's zone batches. Each part of a zone
+ * has its own (a roofed part none), and which parts are drawn depends on the
+ * view, so the zone's light is the one most of the frame's instances use.
+ */
+static void zone_light(const GfxWorldFrame *f)
+{
+	if (g_zl.at != g_serial) {
+		g_zl.n = 0;
+		g_zl.best = 0;
+	}
+	for (uint32_t i = 0; i < f->ninst; ++i) {
+		const GfxWorldInst *w = &f->inst[i];
+		struct zone_light l;
+		uint32_t k = 0;
+
+		memcpy(l.col, w->sun_col, sizeof(l.col));
+		memcpy(l.amb, w->ambient, sizeof(l.amb));
+		memcpy(l.dir, w->sun_dir, sizeof(l.dir));
+		while (k < g_zl.n && memcmp(&g_zl.seen[k], &l, sizeof(l)))
+			++k;
+		if (k == g_zl.n) {
+			if (k == 8)
+				continue;
+			g_zl.seen[k] = l;
+			g_zl.count[k] = 0;
+			g_zl.n++;
+		}
+		if (++g_zl.count[k] > g_zl.count[g_zl.best])
+			g_zl.best = k;
+	}
+	if (g_zl.n) {
+		g_zl.l = g_zl.seen[g_zl.best];
+		g_zl.at = g_serial;
+	}
+}
+
+/* Whether the scene renderer drew the zone lately. */
+static int zone_lit(void)
+{
+	return g_zl.at && g_zl.at + 2 >= g_serial;
+}
+
+/*
+ * The sun's or moon's color for the effects, or NULL when there is none, and
+ * the ambient light with it. The zone's own when it was drawn lately: a draw of
+ * the moon just outside the view brings a light of its own.
+ */
+static const float *scene_sun(const GfxScene *s, const float **amb)
+{
+	if (zone_lit()) {
+		if (amb)
+			*amb = g_zl.l.amb;
+		return g_zl.l.dir[3] > 0.0f ? g_zl.l.col : NULL;
+	}
+	if (amb)
+		*amb = s->ambient;
+	return s->sun_dir[3] != 0.0f ? s->sun_color : NULL;
+}
+
+/*
  * Builds the effects' writes into w (x holds what they point at) and returns
  * how many. f is the zone's batch (its occlusion noted, lamps binned, items
  * kept for the cubes, per pixel only), or NULL for the characters'.
@@ -13104,6 +13179,8 @@ static uint32_t world_fx(WorldFx *x, const GfxWorldFrame *f, GfxTex *depth,
 		ao_note(f, depth);
 	int ao = ao_uniforms(&x->abi);
 
+	if (f)
+		zone_light(f);
 	if (f && tracing_on()) {
 		if (ao)
 			gfx_trace_f32_set(&gfx_trace.scene.ao_bound, 1.0f);
@@ -17976,8 +18053,7 @@ static float fog_at_cam(float sigma, float cam_y)
 /* The haze's density at the fixed height */
 static float fog_sigma(const GfxScene *s)
 {
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								600.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
 	fog_end = fminf(fmaxf(fog_end, 20.0f), 3000.0f);
 	float k = fmaxf(g_fxs.fog_density, 0.0f) * 3.2f /
 		  fog_end; /* exp(-3.2): 4% */
@@ -18054,16 +18130,19 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	      vh = (float)s->vp[3];
 	if (vw < 16 || vh < 16 || vx + vw > ct->w || vy + vh > ct->h)
 		vx = vy = 0, vw = (float)ct->w, vh = (float)ct->h;
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								600.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 600.0f;
 	u.cam[0] = iv[12], u.cam[1] = iv[13], u.cam[2] = iv[14],
 	u.cam[3] = fminf(fmaxf(fog_end, 20.0f), 3000.0f) * 1.5f;
 	/*
-	 * Toward the sun (or moon) in world space. The scene's is in camera
-	 * space.
+	 * Toward the sun (or moon) in world space: the zone's, or else the
+	 * scene's, which is in camera space.
 	 */
 	float sd[3] = { 0, -1, 0 };
-	if (s->sun_dir[3] != 0.0f)
+
+	if (zone_lit()) {
+		if (g_zl.l.dir[3] > 0.0f)
+			memcpy(sd, g_zl.l.dir, sizeof(sd));
+	} else if (s->sun_dir[3] != 0.0f)
 		for (int j = 0; j < 3; ++j)
 			sd[j] = s->sun_dir[0] * iv[j] +
 				s->sun_dir[1] * iv[4 + j] +
@@ -18080,11 +18159,12 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	int shafts = g_fxs.post_shafts > 0.0f && g_shd.zmap &&
 		     g_shd.cframe == g_serial && g_shd.u.dir[3] > 0.0f;
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
+	const float *zs = scene_sun(s, NULL);
+
 	for (int c = 0; c < 3; ++c)
-		u.sunc[c] = shafts || s->sun_dir[3] == 0.0f ?
-				    0.0f :
-				    fmaxf(s->sun_color[c], 0.0f) *
-					    (0.15f + 0.6f * low * low);
+		u.sunc[c] = shafts || !zs ? 0.0f :
+					    fmaxf(zs[c], 0.0f) *
+						    (0.15f + 0.6f * low * low);
 	/* The mist round a lamp uses its own density, not the haze's. */
 	u.p[0] = fog_at_cam(fog_sigma(s), u.cam[1]),
 	u.p[1] = fmaxf(g_fxs.fog_thin, 0.0f),
@@ -18141,8 +18221,7 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	memcpy(u.m, g_shd.u.m, sizeof u.m),
 		memcpy(u.cas, g_shd.u.cas, sizeof u.cas);
 	/* The haze: as thick as the game's fog, thicker the nearer its end */
-	float fog_end = s->fog[2] != 0.0f && s->fog[1] > 1.0f ? s->fog[1] :
-								1000.0f;
+	float fog_end = s->fog[1] > 1.0f ? s->fog[1] : 1000.0f;
 	fog_end = fminf(fmaxf(fog_end, 30.0f), 3000.0f);
 	memcpy(u.cam, g_shd.u.cam, 12);
 	u.cam[3] = fminf(fmaxf(g_fxs.shafts_dist, 10.0f), fog_end * 1.5f);
@@ -18154,9 +18233,10 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 	 * are drawn, strongest with the light low
 	 */
 	float sc[3] = { 1.0f, 0.95f, 0.85f };
-	if (s->sun_dir[3] != 0.0f)
-		sc[0] = s->sun_color[0], sc[1] = s->sun_color[1],
-		sc[2] = s->sun_color[2];
+	const float *zs = scene_sun(s, NULL);
+
+	if (zs)
+		memcpy(sc, zs, sizeof(sc));
 	float up = fmaxf(-u.sun[1], 0.0f), low = 1.0f - up;
 	float k =
 		g_fxs.post_shafts * g_shd.u.info[2] *
@@ -19438,7 +19518,9 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 				gfx_normalize3(g_fx.sunw);
 			}
 			g_fx.sunw_seen = g_serial;
-			fx_ease(g_fx.suncol, s->sun_color, 3, 0.1f);
+			const float *zs = scene_sun(s, NULL);
+
+			fx_ease(g_fx.suncol, zs ? zs : s->sun_color, 3, 0.1f);
 		}
 		/*
 		 * Keep the sun for whatever wants it: its shadows, the god rays
@@ -19472,12 +19554,15 @@ static void scene_fx(GfxTex *color, const GfxScene *s)
 					fminf(fmaxf((e - 0.05f) / 0.15f, 0.0f),
 					      1.0f);
 			if (own) {
-				float dl = 0.2126f * s->sun_color[0] +
-					   0.7152f * s->sun_color[1] +
-					   0.0722f * s->sun_color[2];
-				float al = 0.2126f * s->ambient[0] +
-					   0.7152f * s->ambient[1] +
-					   0.0722f * s->ambient[2];
+				static const float none[3];
+				const float *amb, *zs = scene_sun(s, &amb);
+
+				if (!zs)
+					zs = none;
+				float dl = 0.2126f * zs[0] + 0.7152f * zs[1] +
+					   0.0722f * zs[2];
+				float al = 0.2126f * amb[0] + 0.7152f * amb[1] +
+					   0.0722f * amb[2];
 				float r = dl / fmaxf(dl + al, 1e-3f);
 				float want = fminf(
 					fmaxf((r - g_fxs.sun_direct) / 0.3f,

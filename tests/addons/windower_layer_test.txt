@@ -24,6 +24,8 @@ run 0.2
 command //wl send
 frames 2
 run 0.3
+command //wl requeue
+frames 3
 text_in 1 the secret word
 text_in 1 please hide me
 text_in 1 a plain line

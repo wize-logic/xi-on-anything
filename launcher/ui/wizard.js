@@ -530,6 +530,7 @@ function renderSummary() {
     row.innerHTML = '<dt></dt><dd><span class="v"></span><button type="button" class="link">Change</button></dd>';
     row.querySelector("dt").textContent = k;
     row.querySelector(".v").textContent = val;
+    row.querySelector(".v").translate = val !== v.name; // a player's own name
     row.querySelector("button").addEventListener("click", () => wzGo(WZ_STEPS.findIndex(([s]) => s === step)));
     dl.append(row);
   }

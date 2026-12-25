@@ -38,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cjk.h"
 #include "d3d_ffi.h"
 #include "host.h"
 #include "plat.h"
@@ -184,16 +185,40 @@ static Face *folder_face(const char *key, const char *family, int bold,
 	return NULL;
 }
 
+static Face *cjk_face(int c)
+{
+	static Face faces[16];
+	static int nfaces;
+	const uint8_t *data;
+	int index;
+
+	for (int i = 0; i < 16 && xi_cjk_font(i, &data, &index); ++i) {
+		Face *f = &faces[i];
+
+		if (i == nfaces) {
+			int off = data ? stbtt_GetFontOffsetForIndex(data,
+								     index) :
+					 -1;
+
+			f->ok = off >= 0 && stbtt_InitFont(&f->info, data, off);
+			++nfaces;
+		}
+		if (f->ok && stbtt_FindGlyphIndex(&f->info, c))
+			return f;
+	}
+	return NULL;
+}
+
 /*
  * A folder font with a glyph for c, when the asked-for font lacks it
- * (fancychat's game icons).
+ * (fancychat's game icons), else the system's CJK font.
  */
 static Face *fallback_face(int c)
 {
 	for (int i = 0; i < g_nfolder_faces; ++i)
 		if (stbtt_FindGlyphIndex(&g_folder_faces[i]->info, c))
 			return g_folder_faces[i];
-	return NULL;
+	return xi_cjk_char((uint32_t)c) ? cjk_face(c) : NULL;
 }
 
 static int contains_ci(const char *s, const char *w)

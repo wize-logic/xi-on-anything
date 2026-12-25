@@ -188,8 +188,13 @@ int d3d8_world_ibuf_info(uint32_t iface, uint32_t *size, uint32_t *index_size);
 int d3d8_world_sampler_front(GfxSampler *out);
 void d3d8_world_sampler_fix(uint32_t iface, GfxSampler *s);
 /* the scene renderer drew the world into the current target with this camera: a scene for the effects (scene.c) */
+/*
+ * zone_fog: the zone's fog start and end, then its color. NULL when only
+ * characters were drawn.
+ */
 void d3d8_world_scene(const float view[16], const float proj[16],
-		      const uint32_t vp[6], uint32_t zone_items);
+		      const uint32_t vp[6], uint32_t zone_items,
+		      const float *zone_fog);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 
 /*

@@ -106,6 +106,18 @@ try('wrap', function()
         r and (r.right .. 'x' .. r.bottom .. ', one line ' .. one.bottom))
 end)
 
+-- a character no font has draws the same box each time; these must differ
+try('CJK text', function()
+    local seen, distinct = {}, 0
+    for _, c in ipairs({ '日', '个', '個', '한' }) do
+        local _, tex, r = plain(c)
+        local n = opaque(tex, r)
+        if n > 0 and not seen[n] then distinct = distinct + 1 end
+        seen[n] = true
+    end
+    check('CJK text', distinct >= 3, distinct .. ' different glyphs of 4')
+end)
+
 if include:find('CreateTextureColor', 1, true) then
     try('colour markers', function()
         local _, pt, pr = plain('ABCD')
