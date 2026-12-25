@@ -746,6 +746,23 @@ static void pager(void)
 	      "discard of a changed page in a frame: the frame back on the stack");
 	check(clean_verdict(g_fl[p_framed], 1, 0, 0, 1) == CLEAN_LOST,
 	      "cleaner commit loses the discarded snapshot even if reuse got the very same frame");
+	/* the page with the object just freed: its bytes stay, unwritten */
+	const uint32_t p_head = 20u + FRAMES + 1u, f_head = g_frame_of[p_head];
+
+	g_fl[p_head] |= CLEAN_F_CLEANING;
+	uint32_t rk = freed_page(&t, p_head, 1, FREED_KEEP, &slot);
+
+	check(f_head && (rk & FREED_WAS_DIRTY) &&
+		      g_frame_of[p_head] == f_head && g_nfree == nfree + 1u &&
+		      !g_slot[p_head] &&
+		      !(g_fl[p_head] &
+			(FREED_F_DIRTY | FREED_F_SWAP | CLEAN_F_CLEANING)),
+	      "the page of what was just freed: its frame kept, nothing to write");
+	touch_page(p_head, 1, 3);
+	check(freed_head(0x5000u / FREED_PAGE, 0x5000u) &&
+		      freed_head(6, 0x5ff0u) && freed_head(5, 0x5ff0u) &&
+		      !freed_head(6, 0x5000u) && !freed_head(4, 0x5000u),
+	      "the pages a freed object starts in");
 	uint32_t rp = freed_page(&t, 12, 1, 1, &slot),
 		 rb = freed_page(&t, 13, 1, 1, &slot),
 		 ru = freed_page(&t, 200, 0, 1, &slot);

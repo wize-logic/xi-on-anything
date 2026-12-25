@@ -16,6 +16,9 @@
  *   FFXI_DISPOBJ=1       the cap is chars_cap's current value when its hook
  *                        is on, else FFXI_DISPOBJ_MAX (15). On by default
  *                        on the Wii. The lever "dispobj".
+ *   FFXI_DISPOBJ_2012=0  without the lower limits the PS2 client had by 2012,
+ *                        in some zones and after a slow frame (dispobj.h).
+ *                        They come with FFXI_DISPOBJ=1.
  *   FFXI_DISPOBJ_COUNT=1 a [dispobj] line every 5 s: buffers, objects,
  *                        where their actors end up, and how many of the 15
  *                        nearest reach OnDraw's counter. No change in
@@ -98,6 +101,64 @@ static struct DoAcc g_do_acc;
 static float g_do_last[3][2];
 static int g_do_last_player;
 
+#if defined(FFXI_DISPOBJ_NOWZONE) && defined(FFXI_DISPOBJ_EVENT)
+#define HAVE_DISPOBJ_2012 1
+#endif
+static int g_do_2012;
+static int g_do_refreshes; /* sixtieths of a second the last frame took */
+#ifdef HAVE_DISPOBJ_2012
+/* The zone's number, in what the pointer FFXI_DISPOBJ_NOWZONE holds. */
+enum { DO_ZONE_NO = 0x40d0c };
+static struct DispobjLimit g_do_limit;
+
+static void do_limit_log(int cap, int limit, int zone, uint32_t now)
+{
+	static int shown = -1, shown_zone;
+	static uint32_t when;
+	int own = limit < cap ? limit : 0;
+
+	if ((own == shown && zone == shown_zone) ||
+	    (shown >= 0 && zone == shown_zone && now - when < 5000))
+		return;
+	if (own)
+		fprintf(stderr,
+			"[dispobj] zone %d: %d characters at most, %s (memory allows %d)\n",
+			zone, own,
+			dispobj_zone_limit(zone, 0) == own ?
+				"the zone's limit" :
+				"a slow frame",
+			cap);
+	else if (shown > 0)
+		fprintf(stderr,
+			"[dispobj] zone %d: %d characters at most, as memory allows\n",
+			zone, cap);
+	shown = own;
+	shown_zone = zone;
+	when = now;
+}
+#endif
+
+/* cap, or the PS2's lower limit of 2012. */
+static int do_limit_2012(int cap)
+{
+#ifdef HAVE_DISPOBJ_2012
+	uint32_t at = g_do_2012 ? rd32(FFXI_DISPOBJ_NOWZONE + RD) : 0;
+	uint32_t now = (uint32_t)(rt_monotonic_ns() / 1000000ull);
+	int zone, limit;
+
+	if (!at)
+		return cap;
+	zone = rd16(at + DO_ZONE_NO);
+	limit = dispobj_limit(&g_do_limit, cap, zone,
+			      rd8(FFXI_DISPOBJ_EVENT + RD), g_do_refreshes,
+			      now);
+	do_limit_log(cap, limit, zone, now);
+	return limit;
+#else
+	return cap;
+#endif
+}
+
 static int do_cap_now(void)
 {
 #if defined(HAVE_CHARS_CAP)
@@ -107,14 +168,49 @@ static int do_cap_now(void)
 #endif
 }
 
+/*
+ * The buffers PutDisplayList's first pass takes: the party and alliance, the
+ * monsters they fight, the ones the server marks, and the player's pet. The PS2
+ * makes and counts these whatever the cap. This client's first pass stops at
+ * the cap, which only showed at 15.
+ */
+static int do_always_kept(void)
+{
+	uint32_t pet = 0;
+	int n = 0;
+
+#if defined(FFXI_DISPOBJ_PET)
+	pet = guest_call(FFXI_DISPOBJ_PET, 0, NULL);
+#endif
+
+	for (uint32_t b = 0; b < DO_BUCKETS; ++b) {
+		int guard = 0;
+
+		for (uint32_t p = rd32(DO_DISPBUFF + 4u * b + RD);
+		     p && guard < 2048; p = rd32(p + 0xe8u), ++guard)
+			n += (rd32(p + 0x12cu) & 0x18000000u) ||
+			     (rd8(p + 0x1d0u) & 4u) || p == pet;
+	}
+	return n;
+}
+
 /* The cap: 130 where ZoneSetUp says so, else the PS2's DISPOBJMAX as ours. */
 static void do_w_cap(Guest *g)
 {
+	int cap, kept;
+
 	if (rd8(DO_ZONE130 + RD)) {
 		RT_NEXT(dispobj_cap, do_w_cap, g);
 		return;
 	}
-	rt_return(g, (uint32_t)do_cap_now(), 0);
+	cap = do_limit_2012(do_cap_now());
+	kept = do_always_kept();
+	rt_return(g, (uint32_t)(kept > cap ? kept : cap), 0);
+}
+
+static int dispobj_caps(void)
+{
+	return g_do_on;
 }
 
 /* The game writes the player's place as the origin; the eye replaces it. */
@@ -352,6 +448,13 @@ static void dispobj_log(void)
 
 static void dispobj_frame(void)
 {
+	static uint64_t last;
+	uint64_t now = rt_monotonic_ns();
+
+	if (last)
+		g_do_refreshes = (int)(((now - last) * 60 + 500000000ull) /
+				       1000000000ull);
+	last = now;
 	g_do_nrec = 0;
 	if (g_do_count)
 		dispobj_log();
@@ -378,6 +481,7 @@ static void dispobj_setup(void)
 #else
 	g_do_on = pe_env("FFXI_DISPOBJ", 0, 1, 0);
 #endif
+	g_do_2012 = pe_env("FFXI_DISPOBJ_2012", 0, 1, 1);
 	g_do_cam = pe_env("FFXI_DISPOBJCAM", 0, 1, 0);
 	g_do_max_set = getenv("FFXI_DISPOBJ_MAX") &&
 		       *getenv("FFXI_DISPOBJ_MAX");
@@ -385,12 +489,22 @@ static void dispobj_setup(void)
 	do_wire();
 	if (g_do_count || g_do_on || g_do_cam)
 		fprintf(stderr,
-			"[dispobj] the PS2's object cap: %s, count %s, bucket origin %s (FFXI_DISPOBJ, FFXI_DISPOBJCAM, "
-			"FFXI_DISPOBJ_COUNT)\n",
-			g_do_on ? "on" : "off", g_do_count ? "on" : "off",
+			"[dispobj] the PS2's object cap: %s, its limits of 2012 %s, count %s, bucket origin %s (FFXI_DISPOBJ, "
+			"FFXI_DISPOBJ_2012, FFXI_DISPOBJCAM, FFXI_DISPOBJ_COUNT)\n",
+			g_do_on ? "on" : "off",
+#ifdef HAVE_DISPOBJ_2012
+			g_do_on && g_do_2012 ? "on" : "off",
+#else
+			"not in this build",
+#endif
+			g_do_count ? "on" : "off",
 			g_do_cam ? "the camera's eye" : "the player's");
 }
 #else
+static int dispobj_caps(void)
+{
+	return 0;
+}
 static void dispobj_frame(void)
 {
 }

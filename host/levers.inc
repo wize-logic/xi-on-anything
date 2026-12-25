@@ -1458,17 +1458,15 @@ static int lv_fxdensity_get(const struct Lever *l, double *v)
 #if defined(HAVE_PS2ENG_OPENS)
 static int lv_opens_set(const struct Lever *l, double v, char *why, size_t nwhy)
 {
-	int n;
-	(void)l;
-	LV_RANGE(0, 1000);
-	g_opens.budget = n,
-	RT_HOOK_IF(opens_gate, n, RT_ORDER_NORMAL, pe_opens_gate);
+	(void)l, (void)why, (void)nwhy;
+	g_opens.on = v != 0;
+	RT_HOOK_IF(opens_gate, g_opens.on, RT_ORDER_NORMAL, pe_opens_gate);
 	lv_pe_frame();
 	return LV_OK;
 }
 static int lv_opens_get(const struct Lever *l, double *v)
 {
-	return (void)l, *v = g_opens.budget, 1;
+	return (void)l, *v = g_opens.on, 1;
 }
 #endif
 /*
@@ -1614,13 +1612,12 @@ static int lv_pattern(const char *name, struct Lever *out)
 		/*
 		 * the PS2's: 62 = 25 draws to the zone's clip range itself
 		 * ((25+25)*0.02 = 1; the PS2 had no option), 64 = 3 no
-		 * animation LOD (0x10457db0 = 3 - v = 0), 63 = 1 no footstep
-		 * effects and 200 = 0 no blur (Windows' options), 58 = 0 the
-		 * blob under each character and the player's own projected one
-		 * (the PS2's; 1 none, 2 High)
+		 * animation LOD (its divider 3 - v = 0), 63 = 0 footstep
+		 * effects, 58 = 2 a projected shadow for each character (0
+		 * blobs and the player's own projected one, 1 none)
 		 */
 		static const short PS2_CFG[][2] = {
-			{ 62, 25 }, { 64, 3 }, { 63, 1 }, { 200, 0 }, { 58, 0 }
+			{ 62, 25 }, { 64, 3 }, { 63, 0 }, { 58, 2 }
 		};
 		out->on = NAN;
 		for (size_t i = 0; i < sizeof(PS2_CFG) / sizeof(PS2_CFG[0]);
@@ -1710,13 +1707,13 @@ static void lv_registry(void)
 		  "15", 0, 0, 15, NULL, NULL, lv_chars_set, lv_chars_get, 1, "",
 		  LV_AB_OK, 3.0f, 0 },
 		{ "nearfirst", NULL,
-		  "1: the actor list sorted nearest first each frame, so the cap keeps the nearest (the PS2's "
-		  "DISPBUFF)",
+		  "1: the actor list sorted nearest first each frame, so the cap keeps the nearest (not the "
+		  "PS2's: it draws every actor that dispobj leaves)",
 		  LV_RUNTIME, "1 on the Wii (FFXI_NEARFIRST=0 off)", 1, 0, 1,
 		  NULL, NULL, lv_near_set, lv_near_get, 0, "", LV_AB_OK, 2.0f,
 		  0 },
 		{ "lod", NULL,
-		  "map LOD: 1 near models everywhere, 2 near where drawn, 0 the game's pick (the PS2's GetModelLOD)",
+		  "map LOD: 1 near models everywhere, 2 near where drawn, 0 the game's pick (by distance; the PS2's GetModelFromNo goes by depth)",
 		  LV_RUNTIME,
 		  "0 on the Wii (the PS2's pick,; --lod near the old), 1 elsewhere (--lod near)",
 		  0, 1, 0, NULL, NULL, lv_lod_set, lv_lod_get, 0, "", LV_AB_OK,
@@ -1824,7 +1821,7 @@ static void lv_registry(void)
 		{ "charsresend", NULL,
 		  "1: a character's draw sends its whole state to GX, every device shadow forgotten first "
 		  "(lights, material, channels, layout, matrices, TEV, raster, texture binds, TLUTs; stage B: a group's first "
-		  "after a material record; the PS2's group packet); 2 GX's texture and vertex caches emptied too; 0 what GX "
+		  "after a material record; a check, not the PS2's way); 2 GX's texture and vertex caches emptied too; 0 what GX "
 		  "is thought to hold skipped",
 		  LV_RUNTIME, "0 (FFXI_GX_CHARS_RESEND)", 1, 0, 1, NULL, NULL,
 		  lv_gx_set, lv_gx_get, 0, "charsresend", LV_AB_OK, 1.0f, 0 },
@@ -1859,7 +1856,7 @@ static void lv_registry(void)
 	 */
 #if defined(HAVE_PS2ENG_BUDGET)
 		{ "fxbudget", NULL,
-		  "1: effects in a budget, no spawns once they fall into the Data heap",
+		  "1: effects in a budget, no spawns once they fall into the Data heap (this port's)",
 		  LV_RUNTIME, "0 (FFXI_PS2_FXBUDGET; FFXI_PS2_ENGINE=1: 1)", 1,
 		  0, 1, NULL, NULL, lv_fxbudget_set, lv_fxbudget_get, 0, "",
 		  LV_AB_OK, 4.0f, 0 },
@@ -1883,7 +1880,7 @@ static void lv_registry(void)
 #endif
 #if defined(HAVE_PS2ENG_FX)
 		{ "fxdensity", NULL,
-		  "1: Config 59's effect density scaled down by the pressure",
+		  "1: Config 59's effect density scaled down by the pressure (this port's)",
 		  LV_RUNTIME, "0 (FFXI_PS2_FXDENSITY; FFXI_PS2_ENGINE=1: 1)", 1,
 		  0, 1, NULL, NULL, lv_fxdensity_set, lv_fxdensity_get, 0, "",
 		  LV_AB_OK, 4.0f, 0 },
@@ -1895,13 +1892,13 @@ static void lv_registry(void)
 #endif
 #if defined(HAVE_PS2ENG_OPENS)
 		{ "opens", NULL,
-		  "n: resource opens a frame (1 the PS2's; 0 off)", LV_RUNTIME,
-		  "0 (FFXI_PS2_OPENS; FFXI_PS2_ENGINE=1: 1)", 1, 0, 1, NULL,
-		  NULL, lv_opens_set, lv_opens_get, 0, "", LV_AB_OK, 5.0f,
-		  12.0f },
+		  "1: loaded files opened until the frame's time is up, as the PS2's load task; 0 all at once",
+		  LV_RUNTIME, "0 (FFXI_PS2_OPENS; FFXI_PS2_ENGINE=1: 1)", 1, 0,
+		  1, NULL, NULL, lv_opens_set, lv_opens_get, 0, "", LV_AB_OK,
+		  5.0f, 12.0f },
 #else
 		{ "opens", NULL,
-		  "n: resource opens a frame (host/ps2eng.inc not in this build: FFXI_PS2_OPENS at boot)",
+		  "1: opens within the frame's time (host/ps2eng.inc not in this build: FFXI_PS2_OPENS at boot)",
 		  LV_BOOT, "unset", 1, 0, 1, "FFXI_PS2_OPENS", NULL, NULL, NULL,
 		  0, "", LV_AB_OK, 0, 0 },
 #endif

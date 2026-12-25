@@ -105,61 +105,73 @@ static void test_pressure(void)
 	struct Ps2Pressure p;
 
 	ps2_pressure_init(&p, 50, 150, 100, 400);
-	ps2_pressure_frame(&p, 1000, 0, 0);
+	ps2_pressure_frame(&p, 1000, 0, 0, 0);
 	CHECK(p.level == 0.0f && !p.alert); /* the first frame: no time yet */
 	for (int i = 1; i <= 100; ++i) /* 30 fps */
-		ps2_pressure_frame(&p, 1000 + 33u * i, 0, 0);
+		ps2_pressure_frame(&p, 1000 + 33u * i, 0, 0, 0);
 	CHECK(near_(p.frame_ms, 33.0f) && p.level == 0.0f && !p.alert);
 	for (int i = 1; i <= 100; ++i) /* 10 fps: half way */
-		ps2_pressure_frame(&p, 4300 + 100u * i, 0, 0);
+		ps2_pressure_frame(&p, 4300 + 100u * i, 0, 0, 0);
 	CHECK(near_(p.frame_ms, 100.0f) && near_(p.level, 0.5f) && !p.alert);
 	uint64_t t = 14300;
 
-	for (int i = 1; i <= 100;
-	     ++i) /* 2 fps, the crowd: full, alert (neck 9 is 150 ms) */
-		ps2_pressure_frame(&p, t += 500, 0, 0);
+	for (int i = 1; i <= 100; ++i) /* 2 fps, the crowd: full, alert */
+		ps2_pressure_frame(&p, t += 500, 0, 0, 0);
 	CHECK(near_(p.level, 1.0f) && p.alert);
 	/*
 	 * a loading screen's 30 s frame counts as 2 s, and the average comes
 	 * back down
 	 */
-	ps2_pressure_frame(&p, t += 30000, 0, 0);
+	ps2_pressure_frame(&p, t += 30000, 0, 0, 0);
 	CHECK(p.frame_ms < 700.0f);
 	for (int i = 1; i <= 200; ++i)
-		ps2_pressure_frame(&p, t += 20, 0, 0);
+		ps2_pressure_frame(&p, t += 20, 0, 0, 0);
 	CHECK(p.level == 0.0f && !p.alert);
-	/* the averaging: one slow frame among fast ones is not an alert */
-	ps2_pressure_frame(&p, t += 400, 0, 0);
-	CHECK(!p.alert);
+	/* one long frame among fast ones: an alert for a frame */
+	ps2_pressure_frame(&p, t += 400, 0, 0, 0);
+	CHECK(p.neck == 12 && p.alert && p.level < 0.5f);
+	ps2_pressure_frame(&p, t += 20, 0, 0, 0);
+	CHECK(p.neck == 6 && !p.alert);
+	/* the halved average: a steady 9 settles at 8, a steady 10 at 9 */
 	for (int i = 1; i <= 50; ++i)
-		ps2_pressure_frame(&p, t += 20, 0, 0);
+		ps2_pressure_frame(&p, t += 150, 0, 0, 0);
+	CHECK(p.neck == 8 && !p.alert);
+	for (int i = 1; i <= 50; ++i)
+		ps2_pressure_frame(&p, t += 165, 0, 0, 0);
+	CHECK(p.neck == 9 && p.alert);
+	/* the Data heap's alert, whatever the frames */
+	for (int i = 1; i <= 50; ++i)
+		ps2_pressure_frame(&p, t += 20, 0, 0, 1);
+	CHECK(p.neck < 9 && p.alert && p.level == 0.0f);
+	for (int i = 1; i <= 50; ++i)
+		ps2_pressure_frame(&p, t += 20, 0, 0, 0);
 
 	/*
-	 * the pager: 250 ms of faults a second is half way, 400 alerts, fast
-	 * frames or not
+	 * the pager: 250 ms of faults a second is half way, 400 is full. The
+	 * PS2's alert has no part in it.
 	 */
 	uint32_t ms = 1000;
 
-	ps2_pressure_frame(&p, t += 20, 1, ms);
+	ps2_pressure_frame(&p, t += 20, 1, ms, 0);
 	CHECK(!p.have_rate);
+	/* 5 ms a 20 ms frame: 250 ms a second */
 	for (int i = 1; i <= 50; ++i)
-		ps2_pressure_frame(&p, t += 20, 1,
-				   ms += 5); /* 5 ms a 20 ms frame: 250 ms/s */
+		ps2_pressure_frame(&p, t += 20, 1, ms += 5, 0);
 	CHECK(p.have_rate && near_(p.fault_rate, 250.0f) &&
 	      near_(p.level, 0.5f) && !p.alert);
 	for (int i = 1; i <= 100; ++i)
-		ps2_pressure_frame(&p, t += 20, 1, ms += 9); /* 450 ms/s */
-	CHECK(p.level == 1.0f && p.alert);
+		ps2_pressure_frame(&p, t += 20, 1, ms += 9, 0); /* 450 ms/s */
+	CHECK(p.level == 1.0f && !p.alert);
 	for (int i = 1; i <= 100; ++i)
-		ps2_pressure_frame(&p, t += 20, 1, ms); /* none */
+		ps2_pressure_frame(&p, t += 20, 1, ms, 0); /* none */
 	CHECK(p.fault_rate == 0.0f && p.level == 0.0f && !p.alert);
 	/* the counter wraps */
 	ms = 0xfffffff0u;
 	for (int i = 1; i <= 100; ++i)
-		ps2_pressure_frame(&p, t += 20, 1, ms += 2);
+		ps2_pressure_frame(&p, t += 20, 1, ms += 2, 0);
 	CHECK(near_(p.fault_rate, 100.0f) && p.level == 0.0f);
 	/* the clock going back starts a new window, no rate from it */
-	ps2_pressure_frame(&p, t - 5000, 1, ms);
+	ps2_pressure_frame(&p, t - 5000, 1, ms, 0);
 	CHECK(near_(p.fault_rate, 100.0f));
 
 	CHECK(ps2_ramp(10, 50, 150) == 0.0f && ps2_ramp(150, 50, 150) == 1.0f &&
@@ -224,17 +236,22 @@ static void test_magic(void)
 	in = magic_base();
 	in.caster_id = in.player_id;
 	CHECK(ps2_magic_decide(&in) == PS2_MAGIC_CASTER);
+	/* on the caster itself: shown */
 	in = magic_base();
-	in.target_id[1] = in.player_id;
+	in.target_id[1] = in.caster_id;
 	CHECK(ps2_magic_decide(&in) == PS2_MAGIC_TARGET);
 	in = magic_base();
 	in.targets = 64;
-	in.target_id[63] = in.player_id;
+	in.target_id[63] = in.caster_id;
 	CHECK(ps2_magic_decide(&in) == PS2_MAGIC_TARGET);
+	/* on the player: skipped */
+	in = magic_base();
+	in.target_id[1] = in.player_id;
+	CHECK(ps2_magic_decide(&in) == PS2_MAGIC_SKIP);
 	/* past the count: not a target */
 	in = magic_base();
 	in.targets = 1;
-	in.target_id[1] = in.player_id;
+	in.target_id[1] = in.caster_id;
 	CHECK(ps2_magic_decide(&in) == PS2_MAGIC_SKIP);
 	/* The count is held to the array. */
 	in = magic_base();
@@ -361,277 +378,67 @@ static void test_budget(void)
 	CHECK(fell_fit == 0 && ref_on == 0 && made_on == 30000);
 }
 
-/* Time-sliced opens. */
-static struct Ps2Opens opens_base(int budget)
-{
-	struct Ps2Opens o;
-
-	memset(&o, 0, sizeof(o));
-	o.budget = budget;
-	o.max_wait_ms = 1000;
-	o.backlog = 8;
-	o.busy = 16;
-	return o;
-}
-
-static const struct Ps2OpenIn OPEN_PLAIN = {
-	0, 0, 2
-}; /* no hold, no event, 2 loads under way */
-
-static int opens_allow(struct Ps2Opens *o, uint32_t task, uint64_t now)
-{
-	return ps2_opens_allow(o, task, now, &OPEN_PLAIN);
-}
-
-/*
- * The game's load tasks as its per-frame task function runs them. A task
- * starts only while the counter is 16 or under, and raises it at once. A
- * read takes read_frames frames, then the gate decides. An open ends the
- * task and lowers the counter. Returns the frames to load them all.
- * *longest is the longest load from its start, in frames. *stalled counts
- * frames in which a queued load could not start.
- */
-static int opens_game(struct Ps2Opens *o, int loads, int read_frames,
-		      uint64_t frame_ms, int *longest, int *stalled,
-		      unsigned int *reasons)
-{
-	enum { MAX = 64 };
-	int started[MAX], state[MAX], at[MAX];
-	int queued = loads, live = 0, frames = 0, next = 0, done = 0;
-	uint64_t now = 0;
-	*longest = 0, *stalled = 0;
-	for (int i = 0; i < MAX; ++i)
-		state[i] = -1;
-	while (done < loads && frames < 10000) {
-		ps2_opens_frame(o);
-		int refused = 0;
-		/*
-		 * the frame's tasks, oldest first: each running task, then the
-		 * new ones (one per load wanting to start)
-		 */
-		for (int i = 0; i < next; ++i) {
-			if (state[i] == 1 && frames - at[i] >= read_frames)
-				state[i] = 2;
-			if (state[i] == 2) {
-				struct Ps2OpenIn in = { 0, 0, live };
-				int r = ps2_opens_allow(
-					o, 0x1000u + (uint32_t)i * 0x50u, now,
-					&in);
-				if (reasons)
-					reasons[r]++;
-				if (r != PS2_OPEN_WAIT) {
-					state[i] = -2;
-					live--;
-					done++;
-					int took = frames - started[i];
-					*longest = took > *longest ? took :
-								     *longest;
-				}
-			}
-		}
-		while (queued && next < MAX) {
-			if (live > 0x10) {
-				refused = 1;
-				break;
-			}
-			live++;
-			queued--;
-			started[next] = frames;
-			at[next] = frames;
-			state[next] = 1;
-			next++;
-		}
-		*stalled += refused;
-		now += frame_ms;
-		frames++;
-	}
-	return done == loads ? frames : -1;
-}
-
+/* Opens within the frame's time. */
 static void test_opens(void)
 {
-	struct Ps2Opens o = opens_base(1);
+	struct Ps2Opens o = { .on = 1 };
+	const uint64_t line = PS2_LINE_NS;
 
 	ps2_opens_frame(&o);
-	CHECK(opens_allow(&o, 0x100, 0) == PS2_OPEN_NOW);
-	CHECK(opens_allow(&o, 0x200, 0) == PS2_OPEN_WAIT);
-	CHECK(opens_allow(&o, 0x300, 0) == PS2_OPEN_WAIT);
-	CHECK(opens_allow(&o, 0x200, 10) ==
-	      PS2_OPEN_WAIT); /* asked again in the frame: still waits */
-	CHECK(o.waited == 3 && o.tasks == 2); /* three deferrals, two tasks */
+	/* the first of a frame opens at any time, the rest until line 248 */
+	CHECK(ps2_opens_allow(&o, 5, 250 * line));
+	CHECK(ps2_opens_allow(&o, 5, 256 * line));
+	CHECK(ps2_opens_allow(&o, 5, (256 + 248) * line));
+	CHECK(!ps2_opens_allow(&o, 5, (256 + 249) * line));
+	/* stopped: the rest of the frame waits too */
+	CHECK(!ps2_opens_allow(&o, 5, 600 * line));
+	CHECK(o.opened == 3 && o.waits == 2);
+	/* 32 queued: no limit */
+	CHECK(ps2_opens_allow(&o, 32, 255 * line));
+	CHECK(!ps2_opens_allow(&o, 31, 0));
 	ps2_opens_frame(&o);
-	CHECK(o.waited_last == 3 && o.waited == 0 && o.opened == 0);
-	CHECK(opens_allow(&o, 0x200, 33) ==
-	      PS2_OPEN_NOW); /* the next frame: one more */
-	CHECK(opens_allow(&o, 0x300, 33) == PS2_OPEN_WAIT);
-	CHECK(o.longest_ms == 33 && o.tasks == 2);
-	/* waited max_wait_ms: through, past the budget */
-	CHECK(opens_allow(&o, 0x300, 1000) == PS2_OPEN_WAITED && o.opened == 2);
-	CHECK(o.longest_ms == 1000);
-	/* its entry is gone: a new wait starts afresh */
-	CHECK(opens_allow(&o, 0x300, 1001) == PS2_OPEN_WAIT && o.tasks == 3);
-	/* a forgotten task (cancelled while it waited) leaves no entry */
-	ps2_opens_forget(&o, 0x300, 1002);
-	for (int i = 0; i < PS2_OPENS_WAITING; ++i)
-		CHECK(o.w[i].task != 0x300);
-	/* the hold, an event, no gate; the hold first */
-	struct Ps2OpenIn hold = { 1, 1, 2 }, event = { 0, 1, 2 };
-
-	CHECK(ps2_opens_allow(&o, 0x400, 1001, &hold) == PS2_OPEN_HOLD);
-	CHECK(ps2_opens_allow(&o, 0x500, 1001, &event) == PS2_OPEN_EVENT);
-	o = opens_base(0);
-	CHECK(opens_allow(&o, 0x100, 0) == PS2_OPEN_OFF &&
-	      opens_allow(&o, 0x200, 0) == PS2_OPEN_OFF);
-	/*
-	 * busy: the game's counter at 16 or more (one more task and state 0
-	 * starts none), every one opens
-	 */
-	o = opens_base(1);
-	opens_allow(&o, 0x100, 0);
-	struct Ps2OpenIn busy = { 0, 0, 16 }, under = { 0, 0, 15 },
-			 unknown = { 0, 0, -1 };
-	CHECK(ps2_opens_allow(&o, 0x200, 0, &busy) == PS2_OPEN_BUSY &&
-	      ps2_opens_allow(&o, 0x300, 0, &busy) == PS2_OPEN_BUSY);
-	CHECK(ps2_opens_allow(&o, 0x400, 0, &under) == PS2_OPEN_WAIT &&
-	      ps2_opens_allow(&o, 0x500, 0, &unknown) == PS2_OPEN_WAIT);
-	o.busy = 0;
-	CHECK(ps2_opens_allow(&o, 0x600, 0, &busy) ==
-	      PS2_OPEN_WAIT); /* FFXI_PS2_OPENS_BUSY=0: no such rule */
-	/* the backlog: 8 waited last frame, every one opens this frame */
-	o = opens_base(1);
-	for (uint32_t t = 1; t <= 9; ++t)
-		opens_allow(&o, t * 16, 0);
-	CHECK(o.waited == 8);
+	CHECK(ps2_opens_allow(&o, 5, 255 * line));
+	/* long after a swap, as on a slow frame */
+	CHECK(ps2_opens_allow(&o, 5, 100000ull * 256 * line));
+	o.on = 0;
 	ps2_opens_frame(&o);
-	for (uint32_t t = 2; t <= 9; ++t)
-		CHECK(opens_allow(&o, t * 16, 33) == PS2_OPEN_BACKLOG);
-	o = opens_base(1);
-	for (uint32_t t = 1; t <= 8; ++t) /* 7 waited: the gate stays */
-		opens_allow(&o, t * 16, 0);
-	ps2_opens_frame(&o);
-	CHECK(opens_allow(&o, 2 * 16, 33) == PS2_OPEN_NOW &&
-	      opens_allow(&o, 3 * 16, 33) == PS2_OPEN_WAIT);
-	/* the table full: through */
-	o = opens_base(1);
-	o.backlog = 0;
-	opens_allow(&o, 1, 0);
-	for (uint32_t t = 2; t < 2 + PS2_OPENS_WAITING; ++t)
-		CHECK(opens_allow(&o, t, 0) == PS2_OPEN_WAIT);
-	CHECK(opens_allow(&o, 0x9999, 0) == PS2_OPEN_FULL);
-	/*
-	 * entries of tasks that went away free themselves after 10 waits (and a
-	 * second)
-	 */
-	ps2_opens_frame(&o);
-	ps2_opens_frame(&o);
-	CHECK(opens_allow(&o, 0x7777, 5000) == PS2_OPEN_NOW);
-	CHECK(opens_allow(&o, 0x8888, 5000) == PS2_OPEN_FULL);
-	CHECK(opens_allow(&o, 0x8888, 11001) == PS2_OPEN_WAIT);
-
-	/*
-	 * a burst at 30 fps: 6 reads done in one frame open one a frame over 6
-	 * frames (under the backlog of 8)
-	 */
-	o = opens_base(1);
-	int pending[40], left = 6, frames = 0, most = 0;
-
 	for (int i = 0; i < 40; ++i)
-		pending[i] = i < 6;
-	uint64_t now = 0;
+		CHECK(ps2_opens_allow(&o, 5, 255 * line));
+}
 
-	while (left && frames < 1000) {
-		ps2_opens_frame(&o);
-		int opened = 0;
+static void test_filter(void)
+{
+	const uint32_t f = PS2_FILTER_OTHERS;
 
-		for (int i = 0; i < 40; ++i)
-			if (pending[i] &&
-			    opens_allow(&o, 0x1000u + (uint32_t)i * 0x50u,
-					now) != PS2_OPEN_WAIT) {
-				pending[i] = 0;
-				left--;
-				opened++;
-			}
-		most = opened > most ? opened : most;
-		now += 33;
-		frames++;
-	}
-	CHECK(!left && frames == 6 && most == 1 && o.longest_ms == 5 * 33);
-	/*
-	 * the same burst at 2 fps: the wait cap opens the rest the third frame
-	 * (1000 ms)
-	 */
-	o = opens_base(1);
-	left = 6;
-	frames = 0;
-	now = 0;
-	for (int i = 0; i < 40; ++i)
-		pending[i] = i < 6;
-	while (left && frames < 1000) {
-		ps2_opens_frame(&o);
-		for (int i = 0; i < 40; ++i)
-			if (pending[i] &&
-			    opens_allow(&o, 0x1000u + (uint32_t)i * 0x50u,
-					now) != PS2_OPEN_WAIT) {
-				pending[i] = 0;
-				left--;
-			}
-		now += 500;
-		frames++;
-	}
-	CHECK(!left && frames == 3);
+	CHECK(f == 0x14100);
+	/* the game's own answer stands while memory is not short */
+	CHECK(ps2_effect_starts(1, f, 0, 0) && !ps2_effect_starts(0, f, 0, 0));
+	CHECK(!ps2_effect_starts(1, f, 1, 0) && !ps2_effect_starts(0, f, 1, 0));
+	/* no filter, no rule */
+	CHECK(ps2_effect_starts(1, 0, 1, 1));
+	/* bit 0: only while fighting */
+	CHECK(ps2_effect_starts(1, f | 1, 1, 0));
+	CHECK(!ps2_effect_starts(1, f | 1, 1, 1));
+	CHECK(ps2_effect_starts(1, f | 1, 1, 2));
+	CHECK(!ps2_effect_starts(1, f | 1, 1, 3));
+}
 
-	/*
-	 * The game's cap (the behaviour review): 40 loads queued, at most 17
-	 * tasks live, reads of 2 frames, 30 fps. Without the backlog and busy
-	 * rules the deferred tasks hold the 17 slots and state 0 refuses new
-	 * loads; with them the gate gives way before the game's cap stops
-	 * loading.
-	 */
-	unsigned int why[PS2_OPEN_REASONS];
-	int longest, stalled;
+static void test_suns(void)
+{
+	int two = 0;
 
-	o = opens_base(0);
-	int f_pc = opens_game(&o, 40, 2, 33, &longest, &stalled, NULL);
-	int stalled_pc = stalled;
-
-	o = opens_base(1);
-	o.backlog = 0;
-	o.busy = 0;
-	int f_bare = opens_game(&o, 40, 2, 33, &longest, &stalled, NULL);
-	int stalled_bare = stalled, longest_bare = longest;
-
-	memset(why, 0, sizeof(why));
-	o = opens_base(1);
-	int f_rules = opens_game(&o, 40, 2, 33, &longest, &stalled, why);
-
-	printf("  opens toy (the game's 17 tasks, 40 loads, 2-frame reads, 30 fps): the PC %d frames (%d stalled), one a\n"
-	       "  frame with no rules %d frames (%d stalled, a load %d frames at most), with backlog 8 and busy 16 %d frames\n"
-	       "  (%d stalled, %d at most; opened now %u, backlog %u, busy %u, waited %u)\n",
-	       f_pc, stalled_pc, f_bare, stalled_bare, longest_bare, f_rules,
-	       stalled, longest, why[PS2_OPEN_NOW], why[PS2_OPEN_BACKLOG],
-	       why[PS2_OPEN_BUSY], why[PS2_OPEN_WAITED]);
-	CHECK(f_pc > 0 && f_bare > 0 && f_rules > 0);
-	CHECK(stalled_bare >
-	      stalled); /* the finding: deferred tasks stop new loads */
-	CHECK(f_rules < f_bare); /* and the rules give way */
-	CHECK(why[PS2_OPEN_BACKLOG] + why[PS2_OPEN_BUSY] > 0 &&
-	      why[PS2_OPEN_FULL] == 0);
-	/*
-	 * the PS2's 32 can never be reached here: with the game's cap no more
-	 * than 17 tasks are ever told to wait
-	 */
-	o = opens_base(1);
-	o.backlog = 0;
-	o.busy = 0;
-	memset(why, 0, sizeof(why));
-	opens_game(&o, 64, 2, 33, &longest, &stalled, why);
-	CHECK(why[PS2_OPEN_FULL] == 0);
-	for (int r = 0; r < PS2_OPEN_REASONS; ++r)
-		CHECK(strcmp(ps2_open_reason(r), "?") != 0);
+	CHECK(ps2_two_suns(0) && ps2_two_suns(50) && ps2_two_suns(99));
+	CHECK(!ps2_two_suns(100) && !ps2_two_suns(231) && !ps2_two_suns(235));
+	CHECK(ps2_two_suns(219) && !ps2_two_suns(539) && ps2_two_suns(540));
+	for (uint32_t z = 100; z < 540; z++)
+		two += ps2_two_suns(z);
+	CHECK(two == 13);
 }
 
 int main(void)
 {
+	test_filter();
+	test_suns();
 	test_pose();
 	test_pressure();
 	test_fx();

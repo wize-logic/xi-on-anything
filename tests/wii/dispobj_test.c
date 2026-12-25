@@ -25,6 +25,29 @@ int main(void)
 	CHECK(dispobj_cap_value(9, 1, 0, -1) == 9);
 	CHECK(dispobj_cap_value(15, 0, 1, 0) == 1);
 	CHECK(dispobj_cap_value(0, 1, 0, -1) == 1);
+	/*
+	 * the limits of 2012: a zone's own, a slow frame's for 15 s, and never
+	 * more than memory allows
+	 */
+	struct DispobjLimit l = { 0 };
+
+	CHECK(dispobj_limit(&l, 50, 230, 0, 2, 1000) == 50);
+	CHECK(dispobj_limit(&l, 50, 50, 0, 2, 1100) == 20);
+	CHECK(dispobj_limit(&l, 15, 50, 0, 2, 1200) == 15);
+	CHECK(dispobj_limit(&l, 50, 246, 0, 20, 1300) == 30);
+	CHECK(dispobj_limit(&l, 50, 48, 0, 2, 1350) == 30);
+	CHECK(dispobj_limit(&l, 50, 9, 0, 2, 1400) == 35);
+	CHECK(dispobj_limit(&l, 50, 96, 0, 2, 1500) == 30);
+	CHECK(dispobj_limit(&l, 50, 96, 1, 2, 1600) == 50);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 6, 2000) == 50);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 7, 2100) == 45);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 13, 2200) == 40);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 2, 17199) == 40);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 2, 17200) == 50);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 7, 0xfffffff0u) == 45);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 2, 100) == 45);
+	CHECK(dispobj_limit(&l, 22, 230, 0, 2, 200) == 22);
+	CHECK(dispobj_limit(&l, 50, 230, 0, 2, 14999) == 50);
 	/* the OnDraw state */
 	CHECK(dispobj_ondraw_state(4, 4, 15) == DOH_S_HIDDEN);
 	CHECK(dispobj_ondraw_state(4, 5, 15) == DOH_S_DRAWN);

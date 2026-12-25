@@ -12,7 +12,8 @@
  * Pose only drawn actors.
  *
  * XiSkeletonActor::OnDraw poses an actor even when it does not draw it
- * (faded out, or failed the probe). The PS2 poses only inside the draw.
+ * (faded out, or failed the probe). The PS2 draws no hidden actor, so it
+ * never poses one. It does pose a faded one, which is left out here too.
  * Posing makes the bone matrices; the motion's time moves in OnMove, not
  * here. Between draws the pose is read for the name's place, the target
  * arrow, effects attached to the actor and footsteps (within 30 of the
@@ -76,16 +77,18 @@ static inline const char *ps2_pose_reason(int r)
 }
 
 /*
- * The pressure: the PS2's mem_alert and average_neck, as this port
- * measures them.
+ * The pressure, two measures.
  *
- * The PS2 sheds work when no free block of its Data heap is over 1 MB
- * (mem_alert) or when its frames run slow (average_neck >= 9, 150 ms). Here
- * the measures are the frame time, averaged over about 8 frames, and on the
- * Wii the pager's busy time on data faults per second, in windows of a
- * second. Each maps to 0 at or under its room and 1 at or over its slow.
- * The level is the larger. Alert is either one at its slow. A frame over
- * 2 s (a loading screen) counts as 2 s.
+ * alert is the PS2's own test, which its UseMagic reads: no free block over
+ * 1 MB in the Data heap (mem_alert), or average_neck at 9 or more. The neck is
+ * a frame's length in 256 scanlines (16.3 ms), and its average is halved into
+ * every frame.
+ *
+ * level is this port's, for the effect density: the frame time, averaged over
+ * about 8 frames, and on the Wii the pager's busy time on data faults per
+ * second, in windows of a second. Each maps to 0 at or under its room and 1 at
+ * or over its slow, and the level is the larger. A frame over 2 s (a loading
+ * screen) counts as 2 s.
  */
 struct Ps2Pressure {
 	/* Settings: frame ms (default 50 and 150). */
@@ -100,6 +103,7 @@ struct Ps2Pressure {
 	int have_rate;
 	float fault_rate; /* data-fault ms a second, last whole window */
 	float level; /* 0..1 */
+	uint32_t neck; /* average_neck */
 	int alert;
 };
 
@@ -126,14 +130,18 @@ static inline float ps2_ramp(float v, float room, float slow)
 
 /*
  * A frame starts at now_ms. have_faults says the pager is there, and
- * fault_ms is its data-fault time so far.
+ * fault_ms is its data-fault time so far. mem_alert is the Data heap's.
  */
 static inline void ps2_pressure_frame(struct Ps2Pressure *p, uint64_t now_ms,
-				      int have_faults, uint32_t fault_ms)
+				      int have_faults, uint32_t fault_ms,
+				      int mem_alert)
 {
 	if (p->last_ms && now_ms >= p->last_ms) {
+		uint64_t neck = (now_ms - p->last_ms) * 1000u / 16270u;
 		float dt = (float)(now_ms - p->last_ms);
 
+		/* The PS2's counter is 16 bits of scanlines. */
+		p->neck = (p->neck + (uint32_t)(neck > 255u ? 255u : neck)) / 2;
 		dt = dt > 2000.0f ? 2000.0f : dt;
 		p->frame_ms =
 			p->frame_ms > 0.0f ?
@@ -159,12 +167,11 @@ static inline void ps2_pressure_frame(struct Ps2Pressure *p, uint64_t now_ms,
 					  p->fault_slow_ms) :
 				 0.0f;
 	p->level = a > b ? a : b;
-	p->alert = p->frame_ms >= p->frame_slow_ms ||
-		   (p->have_rate && p->fault_rate >= p->fault_slow_ms);
+	p->alert = mem_alert || p->neck >= 9;
 }
 
 /*
- * Effect density by load.
+ * Effect density by load. This port's, not the PS2's.
  *
  * The PC has its own density control: Config 59's factor, which scales the
  * generators' spawn counts and intervals and some particle counts. The PS2
@@ -191,7 +198,7 @@ static inline float ps2_fx_factor(float level, float fxmin)
  * The PS2's XiControlActor::UseMagic, under mem_alert or average_neck >= 9,
  * refuses an action as its own refusal does: no effect loaded or run, the
  * status deleted, its battle messages still put. It spares weapon skills,
- * the player's own actions, and actions that target the player. The PC's
+ * the player's own actions, and actions the caster is a target of. The PC's
  * UseMagic has the same refusal but no skip; the hook makes its test fail
  * under the same conditions. The PC's tech path (kinds 3, 0xe, 0xf) runs.
  * Every other kind that reaches UseMagic is skipped alike, as on the PS2:
@@ -202,7 +209,7 @@ enum {
 	PS2_MAGIC_CALM, /* no alert */
 	PS2_MAGIC_UNKNOWN, /* no player id, or the status has no result */
 	PS2_MAGIC_CASTER, /* the player casts */
-	PS2_MAGIC_TARGET, /* the player is a target */
+	PS2_MAGIC_TARGET, /* the caster is a target */
 	PS2_MAGIC_TECH, /* kinds 3, 0xe, 0xf: the tech path, as the PS2 */
 	PS2_MAGIC_REASONS
 };
@@ -230,7 +237,7 @@ static inline int ps2_magic_decide(const struct Ps2MagicIn *in)
 	if (in->caster_is_player || in->caster_id == in->player_id)
 		return PS2_MAGIC_CASTER;
 	for (int i = 0; i < in->targets && i < PS2_MAGIC_TARGETS; ++i)
-		if (in->target_id[i] == in->player_id)
+		if (in->target_id[i] == in->caster_id)
 			return PS2_MAGIC_TARGET;
 	if (in->kind == 3 || in->kind == 0xe || in->kind == 0xf)
 		return PS2_MAGIC_TECH;
@@ -246,11 +253,10 @@ static inline const char *ps2_magic_reason(int r)
 }
 
 /*
- * Effects in a fixed budget.
+ * Effects in a fixed budget. This port's, not the PS2's.
  *
- * The PS2 makes its effects' elements in their own heap and makes none
- * when it is full. This client allocates them from the second heap and
- * falls back to the Data heap, then ends the game when that fails too.
+ * Both clients make the effects' elements in their own heap and fall back to
+ * the Data heap when it is full. This one ends the game when that fails too.
  * ElemGenerate cannot take a NULL element, so the fallback stays and the
  * spawn is what is refused. Once an element lands outside the effects'
  * heap the budget is full. Spawns of repeating generators (the generators'
@@ -290,155 +296,82 @@ static inline int ps2_fxbudget_spawn(struct Ps2FxBudget *b, uint64_t now_ms)
 }
 
 /*
- * Time-sliced opens.
+ * Opens within the frame's time.
  *
- * The PS2 opens (parses) at most one loaded file a frame, unless 32 or more
- * tasks wait. This client's load task opens a file in the same frame its
- * read ends. The hook makes "read done" look like "still reading" once the
- * frame's budget is spent, so the task comes back next frame.
- *
- * The game starts no task while its counter is over 0x10, and the counter
- * drops only when a task ends. So at most 17 tasks live, and a deferred
- * one keeps its slot and buffer. Two rules on that cap replace the PS2's
- * "32 wait" rule.
- *
- * The gate opens up to the budget a frame. Past it a task waits, unless:
- *   hold     the hold after a zone-in is on (the zone and the player's own
- *            models load there);
- *   event    an event holds full effects;
- *   busy     the game's counter is at busy (16) or more: one more task and
- *            no new load starts;
- *   backlog  backlog (8) or more tasks waited the frame before;
- *   waited   it has waited max_wait_ms already;
- *   full     the wait table is full.
+ * The PS2's load task opens (parses) every file whose read is done until the
+ * scanline counter, which each swap resets, is within 8 lines of a multiple of
+ * 256: the last half millisecond of each 16.3. The first of a frame is not
+ * tested, and with 32 or more loads queued none is. Once stopped, the rest
+ * wait for the next frame.
  */
-#define PS2_OPENS_WAITING 64
-
-struct Ps2OpenWait {
-	uint32_t task;
-	uint64_t since_ms;
-};
+#define PS2_LINE_NS 63556u
 
 struct Ps2Opens {
-	int budget; /* setting: opens a frame, 0 for no gate */
-	uint32_t max_wait_ms; /* setting: the longest a task waits (1000) */
-	/*
-	 * Settings, 0 for no rule: no gate once backlog waited last frame
-	 * (8), or while the game's counter is at busy or more (16).
-	 */
-	int backlog;
-	int busy;
+	int on;
 	int opened; /* this frame */
-	int waited, waited_last; /* tasks told to wait, this and last frame */
-	struct Ps2OpenWait w[PS2_OPENS_WAITING];
-	/* For the log: the longest wait let through, and waits begun. */
-	uint32_t longest_ms;
-	uint32_t tasks;
-};
-
-enum {
-	PS2_OPEN_NOW, /* within the budget */
-	PS2_OPEN_WAIT, /* deferred to the next frame */
-	PS2_OPEN_OFF, /* no gate */
-	PS2_OPEN_HOLD, /* the hold after a zone-in */
-	PS2_OPEN_EVENT, /* an event holds full effects */
-	PS2_OPEN_BUSY, /* the game's own cap is near */
-	PS2_OPEN_BACKLOG, /* backlog or more waited last frame */
-	PS2_OPEN_WAITED, /* waited max_wait_ms */
-	PS2_OPEN_FULL, /* the wait table is full */
-	PS2_OPEN_REASONS
+	int stopped; /* this frame's time is up */
+	uint32_t waits; /* for the log: opens put off */
 };
 
 static inline void ps2_opens_frame(struct Ps2Opens *o)
 {
-	o->waited_last = o->waited;
-	o->waited = 0;
 	o->opened = 0;
+	o->stopped = 0;
 }
 
-static inline void ps2_opens_forget(struct Ps2Opens *o, uint32_t task,
-				    uint64_t now_ms)
+/* A read is done, ns after the frame began. Returns 0 to open it later. */
+static inline int ps2_opens_allow(struct Ps2Opens *o, int queued, uint64_t ns)
 {
-	for (int i = 0; i < PS2_OPENS_WAITING; ++i)
-		if (o->w[i].task == task) {
-			uint64_t d = now_ms - o->w[i].since_ms;
-
-			if (d > o->longest_ms)
-				o->longest_ms = (uint32_t)d;
-			o->w[i].task = 0;
-		}
+	if (o->on && o->opened && queued < 32 &&
+	    (o->stopped || ns / PS2_LINE_NS % 256u > 248u)) {
+		o->stopped = 1;
+		o->waits++;
+		return 0;
+	}
+	o->opened++;
+	return 1;
 }
 
 /*
- * What the gate is told besides the task: the hold, an event, and the
- * game's task counter (-1 when not known).
+ * The filter for battle effects both clients got after 2003 (the game's own is
+ * Config 146). A bit for each pair of caster and target:
+ *   bits 1-4 I cast, 5-8 a monster, 9-12 my party or alliance, 13-16 others
+ * and in each four the target is me, a monster, my party, others. Bit 0 keeps
+ * the filter to when I am fighting (status 1 or 3).
  */
-struct Ps2OpenIn {
-	int hold, event, in_flight;
+enum {
+	/* others on monsters and on others, monsters on others */
+	PS2_FILTER_OTHERS = 1 << 14 | 1 << 16 | 1 << 8,
 };
 
 /*
- * A task found its read done. Returns PS2_OPEN_WAIT to defer it, else the
- * reason it opens now.
+ * Whether a script may start an effect. shown is the filter's answer. While
+ * memory is short the 2012 PS2 client starts none, with a filter that counts
+ * at the time.
  */
-static inline int ps2_opens_allow(struct Ps2Opens *o, uint32_t task,
-				  uint64_t now_ms, const struct Ps2OpenIn *in)
+static inline int ps2_effect_starts(int shown, uint32_t filter, int alert,
+				    uint32_t status)
 {
-	int r;
-
-	if (o->budget <= 0)
-		r = PS2_OPEN_OFF;
-	else if (in->hold)
-		r = PS2_OPEN_HOLD;
-	else if (in->event)
-		r = PS2_OPEN_EVENT;
-	else if (o->busy > 0 && in->in_flight >= o->busy)
-		r = PS2_OPEN_BUSY;
-	else if (o->backlog > 0 && o->waited_last >= o->backlog)
-		r = PS2_OPEN_BACKLOG;
-	else if (o->opened < o->budget)
-		r = PS2_OPEN_NOW;
-	else {
-		int at = -1, free_ = -1;
-
-		for (int i = 0; i < PS2_OPENS_WAITING; ++i) {
-			if (o->w[i].task == task)
-				at = i;
-			/*
-			 * An entry left by a task that went away without
-			 * opening is free after 10 waits' time.
-			 */
-			if (free_ < 0 &&
-			    (!o->w[i].task ||
-			     now_ms - o->w[i].since_ms >
-				     10ull * o->max_wait_ms + 1000u))
-				free_ = i;
-		}
-		if (at < 0 && free_ < 0)
-			r = PS2_OPEN_FULL;
-		else if (at >= 0 &&
-			 now_ms - o->w[at].since_ms >= o->max_wait_ms)
-			r = PS2_OPEN_WAITED;
-		else {
-			if (at < 0) {
-				o->w[free_].task = task;
-				o->w[free_].since_ms = now_ms;
-				o->tasks++;
-			}
-			o->waited++;
-			return PS2_OPEN_WAIT;
-		}
-	}
-	o->opened++;
-	ps2_opens_forget(o, task, now_ms);
-	return r;
+	if (!shown || !filter)
+		return shown;
+	if ((filter & 1) && status != 1 && status != 3)
+		return shown;
+	return !alert;
 }
 
-static inline const char *ps2_open_reason(int r)
+/*
+ * The zones the 2012 PS2 client lights with two suns (0x1b4aa0 there). It
+ * lights every other zone with one.
+ */
+static inline int ps2_two_suns(uint32_t zone)
 {
-	static const char *const N[PS2_OPEN_REASONS] = {
-		"now",	"wait",	   "off",    "hold", "event",
-		"busy", "backlog", "waited", "full"
-	};
-	return r >= 0 && r < PS2_OPEN_REASONS ? N[r] : "?";
+	static const unsigned char more[] = { 129, 136, 137, 138, 155, 156, 164,
+					      171, 175, 182, 189, 199, 219 };
+
+	if (zone < 100 || zone >= 540)
+		return 1;
+	for (unsigned int i = 0; i < sizeof(more); i++)
+		if (zone == more[i])
+			return 1;
+	return 0;
 }

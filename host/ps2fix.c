@@ -410,11 +410,24 @@ static int g_split_ok, g_disint_ok, g_emit_ok;
 static uint32_t g_out,
 	g_parent; /* guest memory: a world position, the smoke's stand-in parent */
 
+/* Three floats of the game's, which are little-endian on every machine. */
+static void read3(float out[3], uint32_t at)
+{
+	for (int i = 0; i < 3; ++i)
+		out[i] = rdf32(at + 4 * i);
+}
+
+static void write3(uint32_t at, const float v[3])
+{
+	for (int i = 0; i < 3; ++i)
+		wrf32(at + 4 * i, v[i]);
+}
+
 static int world_pos(uint32_t particle, float out[3])
 {
 	guest_thiscall(FFXI_PARTICLE_WORLD_POS, particle, 1,
 		       (uint32_t[]){ g_out });
-	memcpy(out, GUEST_PTR(g_out), 12);
+	read3(out, g_out);
 	return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
 }
 
@@ -461,13 +474,16 @@ static void smoke(uint32_t particle, uint32_t rec)
 		memcpy(GUEST_PTR(g_parent), GUEST_PTR(particle), 0x200);
 		uint32_t local = g_parent + 0x54;
 		float l0[3], w0[3], m[3][3];
-		memcpy(l0, GUEST_PTR(local), 12);
+
+		read3(l0, local);
 		if (!world_pos(g_parent, w0))
 			continue;
 		for (int c = 0; c < 3; ++c) {
 			float w[3], l[3];
-			memcpy(l, l0, 12), l[c] += 1.0f,
-				memcpy(GUEST_PTR(local), l, 12);
+
+			memcpy(l, l0, 12);
+			l[c] += 1.0f;
+			write3(local, l);
 			world_pos(g_parent, w);
 			for (int r = 0; r < 3; ++r)
 				m[r][c] = w[r] - w0[r];
@@ -486,7 +502,7 @@ static void smoke(uint32_t particle, uint32_t rec)
 				k[r][c] = d[r];
 			l[c] = l0[c] + det3((const float (*)[3])k) / det;
 		}
-		memcpy(GUEST_PTR(local), l, 12);
+		write3(local, l);
 		wr32(gen + 0xCC, 0); /* the generator's countdown: emit now */
 #ifdef FFXI_PARTICLE_EMIT
 		guest_thiscall(FFXI_PARTICLE_EMIT, gen, 1,
@@ -527,8 +543,12 @@ static void skin_part(Guest *g)
 	if (g_split_ok && (fx & D3D8_FIX_HALO_MAX)) {
 		/* the halo cap's model position: the first bone's translation (portfix's SkinAt) */
 		uint32_t pal = rd32(FFXI_SCENE_PALETTE);
-		if (readable(pal + 48, 12))
-			d3d8_skinned_at((const float *)GUEST_PTR(pal + 48));
+		float at[3];
+
+		if (readable(pal + 48, 12)) {
+			read3(at, pal + 48);
+			d3d8_skinned_at(at);
+		}
 	}
 #endif
 	if (g_split_ok && (fx & D3D8_FIX_SHINE))

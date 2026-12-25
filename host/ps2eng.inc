@@ -112,7 +112,7 @@ static void pe_pressure_setup(void)
 #if defined(FFXI_WII)
 		", the pager's data faults %.0f-%.0f ms a second (FFXI_PS2_FAULT_ROOM, _SLOW)"
 #endif
-		"; alert at the slow end (the PS2's mem_alert or neck 9)\n",
+		"; alert, the PS2's: no free block over 1 MB in the Data heap, or frames over about 150 ms\n",
 		g_pe_pressure.frame_room_ms, g_pe_pressure.frame_slow_ms
 #if defined(FFXI_WII)
 		,
@@ -123,6 +123,8 @@ static void pe_pressure_setup(void)
 
 static void pe_pressure_frame(uint64_t now)
 {
+	static int mem_alert;
+
 	if (!g_pe_pressure_on)
 		return;
 	int have = 0;
@@ -134,7 +136,13 @@ static void pe_pressure_frame(uint64_t now)
 		ms = p.data_ms;
 	}
 #endif
-	ps2_pressure_frame(&g_pe_pressure, now, have, ms);
+#if defined(HAVE_CHARS_CAP)
+	uint32_t big = data_big_free(now);
+
+	if (big != BIG_UNKNOWN)
+		mem_alert = !big;
+#endif
+	ps2_pressure_frame(&g_pe_pressure, now, have, ms, mem_alert);
 }
 
 static int pe_pressure_log(char *out, size_t n)
@@ -396,8 +404,9 @@ static void pe_fx_setup(void)
  * and the game takes its own refusal: the cast cleared, the status
  * destroyed (which puts its battle messages and drops its locks). No effect
  * is loaded or run. The status's result block (+0xc) holds the caster's id
- * at +8, the kind at +0xc, the target count at +0x1c, its room at +0x64,
- * and the 0x34-byte target entries at +0x20 (id at +4).
+ * at +8, the kind at +0xc, the results' count at +0x1c and the targets' at
+ * +0x1e, the entries' room at +0x64, and the 0x34-byte entries at +0x20 (the
+ * target's id at +4).
  */
 #if defined(HAVE_PS2ENG_FRAME) && defined(FFXI_HOOK_MAGIC_SKIP) && \
 	defined(FFXI_ACTOR_TABLE) && defined(FFXI_REF_PLAYER)
@@ -421,7 +430,7 @@ static void pe_magic(Guest *g)
 	if (r) {
 		in.caster_id = rd32(r + 8u);
 		in.kind = rd32(r + 0xcu);
-		int count = (int16_t)rd16(r + 0x1cu),
+		int count = (int16_t)rd16(r + 0x1eu),
 		    room = (int16_t)rd16(r + 0x64u);
 		uint32_t entries = rd32(r + 0x20u);
 		int n = count < room ? count : room;
@@ -593,128 +602,73 @@ static void pe_budget_setup(void)
 #endif
 
 /*
- * Time-sliced opens (FFXI_PS2_OPENS). The opens_gate hook sits in the load
- * task's per-frame function, at its test of "still reading" (al; esi the
- * task: +0x38 the read's buffer, +0x3c cancelled). When the read is done,
- * the task is not cancelled and has its buffer, ps2_opens_allow decides.
- * PS2_OPEN_WAIT makes al 1, so the task returns as if still reading and
- * comes back next frame; the parse runs then. The reads are not gated:
- * they run in the background, and the open is the spike.
- *
- *   FFXI_PS2_OPENS          opens a frame (1, the PS2's; 0 off)
- *   FFXI_PS2_OPENS_WAIT     the longest a task waits (ms, 1000)
- *   FFXI_PS2_OPENS_HOLD     seconds after a zone-in with no gate (30)
- *   FFXI_PS2_OPENS_BACKLOG  no gate once this many waited last frame (8)
- *   FFXI_PS2_OPENS_BUSY     no gate while the game's load counter is at
- *                           this or more (16; the game's cap is 17 tasks)
- * Events are never gated. The counts reset in ps2_frame.
+ * Opens within the frame's time (FFXI_PS2_OPENS). The opens_gate hook sits in
+ * the load task's per-frame function, at its test of "still reading" (al; esi
+ * the task: +0x38 the read's buffer, +0x3c cancelled). When the read is done,
+ * the task is not cancelled and has its buffer, ps2_opens_allow decides. To
+ * wait, al becomes 1, so the task returns as if still reading and comes back
+ * next frame.
  */
 #if defined(HAVE_PS2ENG_FRAME) && defined(FFXI_HOOK_OPENS_GATE) && \
 	defined(FFXI_FX_FULL) && defined(FFXI_LOAD_INFLIGHT)
 #define HAVE_PS2ENG_OPENS 1
 extern GuestFn rt_hook_opens_gate;
 static struct Ps2Opens g_opens;
-static uint32_t g_opens_hold_ms = 30000;
-static uint64_t g_opens_hold_until;
-static uint32_t g_opens_by[PS2_OPEN_REASONS]; /* since the last line */
-static uint32_t g_opens_deferred_frames; /* frames with a task told to wait */
+static uint64_t g_opens_ns; /* the frame's start */
+static uint32_t g_opens_n; /* since the last line */
 static int g_opens_flight_most; /* the game's counter's highest, per line */
 
 static void pe_opens_gate(Guest *g)
 {
+	uint32_t task = g->esi;
+	int queued;
+
 	if (g->eax & 0xffu) /* still reading */
 		return;
-	uint32_t task = g->esi;
-	/* The clock, not the frame's start, so a wait ends even mid-frame. */
-	uint64_t now = rt_monotonic_ns() / 1000000ull;
-	/* Cancelled, or no buffer: the game's own paths. Drop its entry. */
-	if (rd8(task + 0x3cu) || !rd32(task + 0x38u)) {
-		ps2_opens_forget(&g_opens, task, now);
+	/* Cancelled, or no buffer: the game's own paths. */
+	if (rd8(task + 0x3cu) || !rd32(task + 0x38u))
 		return;
-	}
-	struct Ps2OpenIn in;
-	in.hold = now < g_opens_hold_until;
-	in.event = rd8(FFXI_FX_FULL + RD) != 0;
-	in.in_flight = (int32_t)rd32(FFXI_LOAD_INFLIGHT + RD);
-	g_opens_flight_most = in.in_flight > g_opens_flight_most ?
-				      in.in_flight :
-				      g_opens_flight_most;
-	int r = ps2_opens_allow(&g_opens, task, now, &in);
-	g_opens_by[r]++;
-	if (r == PS2_OPEN_WAIT)
+	queued = (int32_t)rd32(FFXI_LOAD_INFLIGHT + RD);
+	if (queued > g_opens_flight_most)
+		g_opens_flight_most = queued;
+	if (ps2_opens_allow(&g_opens, queued, rt_monotonic_ns() - g_opens_ns))
+		g_opens_n++;
+	else
 		g->eax |= 1u;
 }
 
 static void pe_opens_frame(void)
 {
-	if (!g_opens.budget)
-		return;
-	static uint64_t zone_when;
-	uint8_t b[4];
-	uint64_t when = 0;
-	/* The hold runs from the zone-in packet's arrival. */
-	if (xi_packet_last(0, 0x00A, b, sizeof(b), &when) &&
-	    when != zone_when) {
-		zone_when = when;
-		g_opens_hold_until =
-			(when ? when : g_pe_now_ms) + g_opens_hold_ms;
-	}
-	g_opens_deferred_frames += g_opens.waited > 0;
+	g_opens_ns = rt_monotonic_ns();
 	ps2_opens_frame(&g_opens);
 }
 
 static int pe_opens_log(char *out, size_t n)
 {
-	if (!g_opens.budget)
+	int o;
+
+	if (!g_opens.on)
 		return 0;
-	int o = snprintf(
-		out, n,
-		"; opens: deferrals %u (tasks %u) in %u frames, longest wait %u ms, loads at most %d (opened:",
-		g_opens_by[PS2_OPEN_WAIT], g_opens.tasks,
-		g_opens_deferred_frames, g_opens.longest_ms,
-		g_opens_flight_most);
-	for (int r = 0; r < PS2_OPEN_REASONS && o < (int)n; ++r)
-		if (r != PS2_OPEN_WAIT && r != PS2_OPEN_OFF)
-			o += snprintf(out + o, n - (size_t)o, " %s %u",
-				      ps2_open_reason(r), g_opens_by[r]);
-	if (o < (int)n)
-		o += snprintf(out + o, n - (size_t)o, ")%s",
-			      g_pe_now_ms < g_opens_hold_until ? " (hold)" :
-								 "");
-	memset(g_opens_by, 0, sizeof(g_opens_by));
-	g_opens_deferred_frames = 0;
-	g_opens.longest_ms = 0;
-	g_opens.tasks = 0;
+	o = snprintf(out, n, "; opens: %u, put off %u, loads at most %d",
+		     g_opens_n, g_opens.waits, g_opens_flight_most);
+	g_opens_n = 0;
+	g_opens.waits = 0;
 	g_opens_flight_most = 0;
 	return o;
 }
 
 static void pe_opens_setup(void)
 {
-	g_opens.budget =
-		pe_env("FFXI_PS2_OPENS", 0, 1000, PE_DEFAULT_ON ? 1 : 0);
-	g_opens.max_wait_ms =
-		(uint32_t)pe_env("FFXI_PS2_OPENS_WAIT", 0, 600000, 1000);
-	g_opens_hold_ms =
-		(uint32_t)pe_env("FFXI_PS2_OPENS_HOLD", 0, 3600, 30) * 1000u;
-	g_opens.backlog =
-		pe_env("FFXI_PS2_OPENS_BACKLOG", 0, PS2_OPENS_WAITING, 8);
-	g_opens.busy = pe_env("FFXI_PS2_OPENS_BUSY", 0, 1000, 16);
-	if (g_opens.budget) {
+	g_opens.on = pe_env("FFXI_PS2_OPENS", 0, 1, PE_DEFAULT_ON);
+	if (g_opens.on) {
 		RT_HOOK(opens_gate, RT_ORDER_NORMAL, pe_opens_gate);
 		g_pe_any = 1;
+		fprintf(stderr,
+			"[ps2eng] opens within the frame's time: on, as the PS2's load task (FFXI_PS2_OPENS=0 off)\n");
+	} else if (pe_loud("FFXI_PS2_OPENS")) {
+		fprintf(stderr,
+			"[ps2eng] opens within the frame's time: off, every load opens the frame its read ends (FFXI_PS2_OPENS=1 on)\n");
 	}
-	if (g_opens.budget)
-		fprintf(stderr,
-			"[ps2eng] time-sliced opens: on, %d a frame (FFXI_PS2_OPENS; 0 off), a task waits at most %u ms "
-			"(FFXI_PS2_OPENS_WAIT); no gate for %u s after a zone-in (FFXI_PS2_OPENS_HOLD), in events, once %d waited the "
-			"frame before (FFXI_PS2_OPENS_BACKLOG), or while the game has %d loads under way (FFXI_PS2_OPENS_BUSY)\n",
-			g_opens.budget, g_opens.max_wait_ms,
-			g_opens_hold_ms / 1000u, g_opens.backlog, g_opens.busy);
-	else if (pe_loud("FFXI_PS2_OPENS"))
-		fprintf(stderr,
-			"[ps2eng] time-sliced opens: off, every load opens the frame its read ends (FFXI_PS2_OPENS=1 "
-			"on)\n");
 }
 #else
 static inline void pe_opens_frame(void)
@@ -735,6 +689,153 @@ static void pe_opens_setup(void)
 }
 #endif
 
+/*
+ * The battle effects' filter (FFXI_PS2_FXFILTER), new in both clients after
+ * 2003. A script's tag that starts an effect reads the filter's setting
+ * (fx_filter_read, its value in eax) and asks whether to show the effect
+ * (fx_filter_ok, the answer in al and the setting in ebx). An effect left out
+ * is never made. The value given here stands in for a setting of 0 at that one
+ * place, so the game's own setting stays as it is. While memory is short the
+ * PS2 then starts no effect at all, the player's own included. This client
+ * does not, so fx_filter_ok adds it.
+ *   FFXI_PS2_FXFILTER=0x14100  the setting (ps2eng.h). 1 is that value
+ */
+#if defined(HAVE_PS2ENG_FRAME) && defined(FFXI_HOOK_FX_FILTER_READ) &&  \
+	defined(FFXI_HOOK_FX_FILTER_OK) && defined(FFXI_ACTOR_TABLE) && \
+	defined(FFXI_ACT_CONTROL)
+extern GuestFn rt_hook_fx_filter_read, rt_hook_fx_filter_ok;
+static uint32_t g_fxf_value;
+static uint32_t g_fxf_n[3]; /* shown, filtered, stopped for memory */
+
+static void pe_fx_filter_read(Guest *g)
+{
+	if (!g->eax)
+		g->eax = g_fxf_value;
+}
+
+/* What the player is doing: 1 and 3 are fighting. */
+static uint32_t pe_own_status(void)
+{
+	uint32_t me =
+		rd32(FFXI_ACTOR_TABLE + RD + 4u * rd16(FFXI_ACT_CONTROL + RD));
+
+	return me ? rd32(me + 0x170u) : 0;
+}
+
+static void pe_fx_filter_ok(Guest *g)
+{
+	int shown = (g->eax & 0xffu) != 0;
+	int starts = ps2_effect_starts(shown, g->ebx, g_pe_pressure.alert,
+				       pe_own_status());
+
+	g_fxf_n[!shown ? 1 : !starts ? 2 : 0]++;
+	if (!starts)
+		g->eax &= ~0xffu;
+}
+
+static int pe_fxfilter_log(char *out, size_t n)
+{
+	int o;
+
+	if (!g_fxf_value)
+		return 0;
+	o = snprintf(
+		out, n,
+		"; battle effects shown %u, filtered %u, stopped for memory %u",
+		g_fxf_n[0], g_fxf_n[1], g_fxf_n[2]);
+	memset(g_fxf_n, 0, sizeof(g_fxf_n));
+	return o;
+}
+
+static void pe_fxfilter_setup(void)
+{
+	const char *e = getenv("FFXI_PS2_FXFILTER");
+
+	g_fxf_value = e ? (uint32_t)strtoul(e, NULL, 0) : 0;
+	if (g_fxf_value == 1)
+		g_fxf_value = PS2_FILTER_OTHERS;
+	if (g_fxf_value) {
+		pe_pressure_setup();
+		RT_HOOK(fx_filter_read, RT_ORDER_NORMAL, pe_fx_filter_read);
+		RT_HOOK(fx_filter_ok, RT_ORDER_NORMAL, pe_fx_filter_ok);
+		g_pe_any = 1;
+		fprintf(stderr,
+			"[ps2eng] battle effects' filter: 0x%x where the game's own is off, and none started under alert (FFXI_PS2_FXFILTER=0 off)\n",
+			g_fxf_value);
+	}
+}
+#else
+static inline int pe_fxfilter_log(char *out, size_t n)
+{
+	(void)out;
+	(void)n;
+	return 0;
+}
+static void pe_fxfilter_setup(void)
+{
+	if (getenv("FFXI_PS2_FXFILTER"))
+		fprintf(stderr,
+			"[ps2eng] build %s has no fx_filter hooks: FFXI_PS2_FXFILTER does nothing\n",
+			FFXI_BUILD);
+}
+#endif
+
+/*
+ * One sun (FFXI_PS2_ONESUN). This client lights a zone's map and characters
+ * with two directional lights. The PS2 has the second one in a few zones only
+ * (ps2_two_suns). Two places: the function that gives the pair (bg_suns, the
+ * second in its second argument, colour at +4), and the map manager's mark for
+ * the second light, set at the start of its draw (sun_mark, the manager in
+ * ebp). With the mark clear the map is lit once.
+ */
+#if defined(HAVE_PS2ENG_FRAME) && defined(FFXI_WRAP_BG_SUNS) && \
+	defined(FFXI_HOOK_SUN_MARK) && defined(FFXI_DISPOBJ_NOWZONE)
+extern GuestFn rt_wrap_bg_suns, rt_hook_sun_mark;
+extern const GuestFn rt_orig_bg_suns;
+
+static int pe_one_sun(void)
+{
+	uint32_t at = rd32(FFXI_DISPOBJ_NOWZONE + RD);
+
+	return at && !ps2_two_suns(rd16(at + 0x40d0cu));
+}
+
+static void pe_bg_suns(Guest *g)
+{
+	uint32_t second = rt_arg(g, 1);
+
+	RT_NEXT(bg_suns, pe_bg_suns, g);
+	if (pe_one_sun())
+		for (uint32_t i = 1; i < 4; i++)
+			wr32(second + 4 * i, 0);
+}
+
+static void pe_sun_mark(Guest *g)
+{
+	if (pe_one_sun())
+		wr32(g->ebp + 0x394a4u, 0);
+}
+
+static void pe_onesun_setup(void)
+{
+	if (!pe_env("FFXI_PS2_ONESUN", 0, 1, PE_DEFAULT_ON))
+		return;
+	RT_WRAP(bg_suns, RT_ORDER_NORMAL, pe_bg_suns);
+	RT_HOOK(sun_mark, RT_ORDER_NORMAL, pe_sun_mark);
+	g_pe_any = 1;
+	fprintf(stderr,
+		"[ps2eng] one sun in the zones the PS2 lights with one (FFXI_PS2_ONESUN=0 off)\n");
+}
+#else
+static void pe_onesun_setup(void)
+{
+	if (getenv("FFXI_PS2_ONESUN"))
+		fprintf(stderr,
+			"[ps2eng] build %s has no bg_suns wrap: FFXI_PS2_ONESUN does nothing\n",
+			FFXI_BUILD);
+}
+#endif
+
 #if defined(HAVE_PS2ENG_FRAME)
 static void pe_log(uint64_t now)
 {
@@ -748,7 +849,8 @@ static void pe_log(uint64_t now)
 			 (now - last) / 1000.0, g_pe_frames);
 	int (*const part[])(char *, size_t) = { pe_pressure_log, pe_pose_log,
 						pe_fx_log,	 pe_magic_log,
-						pe_budget_log,	 pe_opens_log };
+						pe_budget_log,	 pe_opens_log,
+						pe_fxfilter_log };
 	for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); ++i) {
 		o = o < (int)sizeof(line) ? o : (int)sizeof(line) - 1;
 		o += part[i](line + o, sizeof(line) - (size_t)o);
@@ -768,6 +870,8 @@ static void ps2_frame(Guest *g)
 	pe_fx_frame();
 	pe_opens_frame();
 	resfree_frame();
+	if (ps2load_wanted())
+		ps2load_frame();
 	pe_log(g_pe_now_ms);
 }
 #endif
@@ -782,9 +886,11 @@ static void setup_ps2_engine(void)
 	pe_magic_setup();
 	pe_budget_setup();
 	pe_opens_setup();
+	pe_fxfilter_setup();
+	pe_onesun_setup();
 	resfree_setup();
 #if defined(HAVE_PS2ENG_FRAME)
-	if (g_pe_any || resfree_wanted())
+	if (g_pe_any || resfree_wanted() || ps2load_wanted())
 		RT_HOOK(ps2_frame, RT_ORDER_NORMAL, ps2_frame);
 #endif
 }

@@ -56,7 +56,8 @@ static void data_heap(Guest *g)
  * into FFXI_CHARS_DRAWN + 4 and counts characters against it (the cap N draws
  * N - 1). The hook, right after that store, writes its own cap there.
  *
- * Nominal FFXI_WII_CHARS_MAX (15 with FFXI_PS2 on; 0 is Config 60 less one),
+ * Nominal FFXI_WII_CHARS_MAX (50 with rule 2, else 15 with FFXI_PS2 on; 0 is
+ * Config 60 less one),
  * floor FFXI_WII_CHARS_MIN (15), +1 every FFXI_WII_CHARCAP_GROW (128) frames
  * with room, -1 under pressure. Pressure (xi_chars_cap_mode):
  *   1  the pager, judged over windows of a second: data faults busy for more
@@ -64,8 +65,7 @@ static void data_heap(Guest *g)
  *      FFXI_WII_CHARCAP_FREE (0: off). Room is at most FFXI_WII_CHARCAP_ROOM
  *      ms (100). No decision for FFXI_WII_CHARCAP_HOLD s (10) after a
  *      zone-in, whose loads are not the characters'.
- *   2  the PS2's own rule on the Data heap, every frame. It walks the heap's
- *      headers, touching every page that has a block: for comparison only.
+ *   2  the PS2's own rule on the Data heap, every frame (data_big_free).
  * Changes are logged at most every 5 s.
  */
 #if defined(FFXI_HOOK_CHARS_CAP) && defined(FFXI_CHARS_DRAWN)
@@ -87,35 +87,23 @@ static double g_cap_heap_first = -1.0;
 static int g_cap_changes, g_cap_from = -1, g_cap_low, g_cap_high;
 static void chars_cap_log(void);
 
-/* The PS2's rule: the first free block over 1 MB, in address order. */
-static int chars_cap_heap(void)
+/* The Data heap's big free block, or BIG_UNKNOWN (heap_spill.inc). */
+#define BIG_UNKNOWN 1u
+static uint32_t data_big_free(uint64_t now);
+/* Whether the object cap is on (dispobj.inc). */
+static int dispobj_caps(void);
+
+/* The PS2's rule: up while that block is over 1.5 MB, down without one. */
+static int chars_cap_heap(uint64_t now)
 {
-#if defined(FFXI_HEAP_RANGES)
-	uint32_t b = rd32(FFXI_HEAP_RANGES), end = rd32(FFXI_HEAP_RANGES + 4);
-	uint32_t n = 0, first = 0;
+	uint32_t first = data_big_free(now);
 
-	if (!b || b >= end)
+	if (first == BIG_UNKNOWN)
 		return 0;
-	while (b && b < end && n++ < 1000000u) {
-		uint32_t next = rd32(b + 8);
-		uint32_t size;
-
-		if (next <= b || next > end)
-			break;
-		size = next - b - 0x20u;
-		if (!rd32(b + 4) && size > 0x100000u) {
-			first = size;
-			break;
-		}
-		b = next;
-	}
 	g_cap_heap_first = first / 1048576.0;
 	if (!first)
 		return -1;
 	return first > 0x180000u ? 1 : 0;
-#else
-	return 0;
-#endif
 }
 
 /*
@@ -133,7 +121,7 @@ static int chars_cap_pressure(uint64_t now_ms)
 	uint8_t b[4];
 
 	if (g_cap_mode == 2)
-		return chars_cap_heap();
+		return chars_cap_heap(now_ms);
 	if (xi_packet_last(0, 0x00A, b, sizeof(b), &when) &&
 	    when != zone_when) {
 		zone_when = when;
@@ -218,7 +206,12 @@ static void chars_cap(Guest *g)
 		g_cap -= g_cap > g_cap_min;
 	else if (d > 0 && g_cap_frame % g_cap_grow == 0)
 		g_cap += g_cap < nominal;
-	wr32(FFXI_CHARS_DRAWN + 4, (uint32_t)g_cap + 1u);
+	/*
+	 * The PS2 caps the objects and draws each one it has. So with dispobj
+	 * on, Config 60's count must not stop a kept actor.
+	 */
+	wr32(FFXI_CHARS_DRAWN + 4,
+	     dispobj_caps() ? 255u : (uint32_t)g_cap + 1u);
 	if (was >= 0 && g_cap != was) {
 		if (g_cap_from < 0) {
 			g_cap_from = was;
@@ -275,14 +268,20 @@ static int chars_cap_env(const char *name, int lo, int hi, int def)
 static void setup_chars_cap(void)
 {
 	char rule[200], nominal[48];
+	int top;
 
 	g_cap_mode = xi_chars_cap_mode();
 	if (!g_cap_mode)
 		return;
 	g_cap_min = chars_cap_env("FFXI_WII_CHARS_MIN", 1, 254, 15);
-	/* 15, the PS2's floor: each character in a crowd costs ~2.8 ms. */
-	g_cap_max_env = chars_cap_env("FFXI_WII_CHARS_MAX", 0, 254,
-				      xi_ps2_limits() ? 15 : 0);
+	/*
+	 * 50 under the PS2's rule, as there. Else 15, its floor: each character
+	 * in a crowd costs ~2.8 ms.
+	 */
+	top = xi_ps2_limits() ? 15 : 0;
+	if (g_cap_mode == 2)
+		top = 50;
+	g_cap_max_env = chars_cap_env("FFXI_WII_CHARS_MAX", 0, 254, top);
 	g_cap_grow = (unsigned int)chars_cap_env("FFXI_WII_CHARCAP_GROW", 1,
 						 1000000, 128);
 	g_cap_hi_ms =
@@ -359,9 +358,23 @@ static void heap_alloc(Guest *g)
 	if (kind < 7 && size > g_alloc_max[kind])
 		g_alloc_max[kind] = size;
 	/* What a small Data heap has to find in one piece. */
-	if (size >= (2u << 20) && ++big <= 50)
-		fprintf(stderr, "[ps2] the game asks %.2f MB of heap kind %u\n",
-			size / 1048576.0, kind);
+	if (size >= (2u << 20) && ++big <= 50) {
+		char path[96];
+		uint64_t fsize, ms;
+
+		fprintf(stderr,
+			"[ps2] the game asks %.2f MB of heap kind %u (from %08x)",
+			size / 1048576.0, kind, rd32(g->esp));
+		if (k32_last_big_file(path, sizeof(path), &fsize, &ms)) {
+			uint32_t now = (uint32_t)(rt_monotonic_ns() / 1000000u);
+			unsigned long long ago = (uint32_t)(now - ms);
+
+			fprintf(stderr, "; the last big file read: %s, ", path);
+			fprintf(stderr, "%.2f MB, %llu ms before",
+				fsize / 1048576.0, ago);
+		}
+		fputc('\n', stderr);
+	}
 }
 
 /* The game's error report: (code). Silent unless its log is on. */
@@ -390,39 +403,18 @@ static void evict_none(Guest *g)
 			g_evict_none);
 }
 
-/*
- * Heap k's blocks in address order. A block's 0x20-byte header has +4
- * nonzero while in use and +8 the next header. mb: used, free and largest
- * free MB, then the block count.
- */
-static void heap_walk(int k, double mb[4])
+#include "mcbfast.inc"
+#include "resfast.inc"
+#include "genfast.inc"
+#include "heap_spill.inc"
+#endif
+
+#ifndef HAVE_HEAP_LIVE
+static uint32_t data_big_free(uint64_t now)
 {
-	uint32_t b = rd32(FFXI_HEAP_RANGES + 8u * (uint32_t)k);
-	uint32_t end = rd32(FFXI_HEAP_RANGES + 8u * (uint32_t)k + 4);
-	uint32_t used = 0, free_ = 0, largest = 0, n = 0;
-
-	while (b && b < end && n++ < 2000000u) {
-		uint32_t next = rd32(b + 8);
-		uint32_t size;
-
-		if (next <= b || next > end)
-			break;
-		size = next - b - 0x20u;
-		if (rd32(b + 4)) {
-			used += size;
-		} else {
-			free_ += size;
-			if (size > largest)
-				largest = size;
-		}
-		b = next;
-	}
-	mb[0] = used / 1048576.0;
-	mb[1] = free_ / 1048576.0;
-	mb[2] = largest / 1048576.0;
-	mb[3] = n;
+	(void)now;
+	return BIG_UNKNOWN;
 }
-
 #endif
 
 /* The game's resource objects, for the census and resfree.inc. */
@@ -457,6 +449,8 @@ static uint32_t res_block_size(uint32_t res)
 
 /* Free a resource at its last release (the resfree lever). */
 #include "resfree.inc"
+#include "ps2load.inc"
+#include "zonetext.inc"
 
 #ifdef HAVE_HEAP_LOG
 
@@ -464,8 +458,10 @@ static uint32_t res_block_size(uint32_t res)
  * The resource census: what the game's file list holds. FFXI_RES_LIST holds
  * the list's head. Each object's next is [[obj + 0x10]], its root is the
  * object whose [+0x28] link points back at itself, and the root's resource
- * [[root + 0x14]] keeps the reference count the cache tests at +0x18. Read
- * while the game may change them: a figure, as heap_walk's.
+ * [[root + 0x14]] keeps the reference count at +0x18: 16 bits, of which bit 15
+ * says that nothing has used it since its load. The cache frees a root at 0 and
+ * never one at 0x8000. Read while the game may change them: a figure, as
+ * heap_walk's.
  */
 #ifdef HAVE_RES_WALK
 static uint32_t res_root(uint32_t o)
@@ -483,6 +479,7 @@ static uint32_t res_root(uint32_t o)
 
 struct res_counts {
 	uint32_t n, roots, ref0, ref0_bytes, roots_bytes, unsized, bad;
+	uint32_t unused, unused_bytes;
 };
 
 static void res_count_root(uint32_t o, struct res_counts *c)
@@ -499,9 +496,12 @@ static void res_count_root(uint32_t o, struct res_counts *c)
 	sz = res_block_size(res);
 	c->unsized += sz == 0;
 	c->roots_bytes += sz;
-	if (rd32(res + 0x18) == 0) {
+	if (rd16(res + 0x18) == 0) {
 		++c->ref0;
 		c->ref0_bytes += sz;
+	} else if (rd16(res + 0x18) == 0x8000u) {
+		++c->unused;
+		c->unused_bytes += sz;
 	}
 }
 
@@ -523,9 +523,10 @@ static void res_census(char *out, size_t cap)
 	pool = rd32(FFXI_RES_POOL);
 	snprintf(
 		out, cap,
-		" resources: %u on the list, %u roots (their own blocks %u KB, %u unsized, %u unreadable), %u ref-0 roots (%u KB); tasks in flight %d; handles %u;",
+		" resources: %u on the list, %u roots (their own blocks %u KB, %u unsized, %u unreadable), %u ref-0 roots (%u KB), %u never used (%u KB); tasks in flight %d; handles %u;",
 		c.n, c.roots, c.roots_bytes >> 10, c.unsized, c.bad, c.ref0,
-		c.ref0_bytes >> 10, (int)rd32(FFXI_RES_TASKS),
+		c.ref0_bytes >> 10, c.unused, c.unused_bytes >> 10,
+		(int)rd32(FFXI_RES_TASKS),
 		res_ok(pool) ? rd32(pool + 0x4000cu) : 0u);
 }
 #else
@@ -593,6 +594,10 @@ static void heap_log_line(const char *why)
 		double mb[4];
 
 		heap_walk(k, mb);
+#ifdef HAVE_HEAP_LIVE
+		if (k < HEAPS_LIVE)
+			heap_live_walked((uint32_t)k, mb[0]);
+#endif
 		heap_put(line, sizeof(line), &o,
 			 " %s %.2f used %.2f free %.2f largest;", NAMES[k],
 			 mb[0], mb[1], mb[2]);
@@ -636,6 +641,89 @@ static void heap_log_line(const char *why)
 }
 #endif
 
+#ifdef HAVE_HEAP_LIVE
+static int g_kinds_done;
+#define KIND_ROWS 128
+struct kind_row {
+	uint32_t vt, bytes, n;
+};
+
+/*
+ * What fills the three heaps: live bytes by the vtable in each block's first
+ * dword, which names its class. The walk faults swapped pages in, so it runs
+ * once a zone at most.
+ */
+static void heap_kinds_log(void)
+{
+	static struct kind_row rows[KIND_ROWS];
+	uint32_t n = 0, other = 0;
+	char line[900];
+	int o = 0;
+
+	for (uint32_t k = 0; k < HEAPS_LIVE; ++k) {
+		uint32_t b = rd32(FFXI_HEAP_RANGES + 8u * k);
+		uint32_t end = rd32(FFXI_HEAP_RANGES + 8u * k + 4u);
+
+		for (uint32_t steps = 0; b && b < end && steps < 200000u;
+		     ++steps) {
+			uint32_t next = rd32(b + 8u), i = 0, vt;
+
+			if (next <= b || next > end)
+				break;
+			if (rd32(b + 4u) && next - b > 0x20u) {
+				vt = rd32(b + 0x20u);
+				while (i < n && rows[i].vt != vt)
+					++i;
+				if (i == n && n < KIND_ROWS)
+					rows[n++] = (struct kind_row){ vt };
+				if (i < n) {
+					rows[i].bytes += next - b;
+					rows[i].n++;
+				} else {
+					other += next - b;
+				}
+			}
+			b = next;
+		}
+	}
+	heap_put(line, sizeof(line), &o, "[heap] by class (vtable KB/blocks):");
+	for (int shown = 0; shown < 24; ++shown) {
+		uint32_t best = 0;
+
+		for (uint32_t i = 1; i < n; ++i)
+			if (rows[i].bytes > rows[best].bytes)
+				best = i;
+		if (!n || !rows[best].bytes)
+			break;
+		heap_put(line, sizeof(line), &o, " %08x %u/%u", rows[best].vt,
+			 rows[best].bytes >> 10, rows[best].n);
+		rows[best].bytes = 0;
+	}
+	fprintf(stderr, "%s; past the table %u KB\n", line, other >> 10);
+}
+
+static void heap_live_log(uint64_t now)
+{
+	static uint64_t last;
+
+	if (g_kinds_due && !g_kinds_done) {
+		g_kinds_done = 1;
+		heap_kinds_log();
+	}
+	if (now - last < 30000u)
+		return;
+	last = now;
+	fprintf(stderr,
+		"[heap] live: data %.2f MB in %u; elem %.2f in %u, %.2f of it Data's; extend %.2f in %u, %.2f of it Data's; characters %u\n",
+		g_live[HEAP_DATA].bytes / 1048576.0, g_live[HEAP_DATA].blocks,
+		g_live[HEAP_ELEM].bytes / 1048576.0, g_live[HEAP_ELEM].blocks,
+		g_live[HEAP_ELEM].lent / 1048576.0,
+		g_live[HEAP_EXTEND].bytes / 1048576.0,
+		g_live[HEAP_EXTEND].blocks,
+		g_live[HEAP_EXTEND].lent / 1048576.0, rd32(FFXI_CHARS_DRAWN));
+}
+#endif
+
 static void heap_log_frame(void)
 {
 #ifdef HAVE_HEAP_LOG
@@ -652,8 +740,15 @@ static void heap_log_frame(void)
 	now = rt_monotonic_ns() / 1000000ull;
 	if (!last)
 		last = now;
+#ifdef HAVE_HEAP_LIVE
+	heap_live_log(now);
+#endif
 	if (xi_packet_last(0, 0x00A, b, sizeof(b), &when) &&
 	    when != zone_when) {
+#ifdef HAVE_HEAP_LIVE
+		g_kinds_due = 0;
+		g_kinds_done = 0;
+#endif
 		zone_when = when;
 		heap_log_line("zone-in");
 		last = now;
@@ -670,14 +765,15 @@ static void heap_log_frame(void)
  * thread. At the ret eax is the merged free block. The free's walk loops
  * hold safepoints, so another thread may have taken the block by then: the
  * ret checks it again (freed_merged_ok) before the pager discards the whole
- * pages this free gave back (FFXI_WII_DISCARD, 1 by default). The PS2's heap
- * reuses a freed load buffer; here its pages would otherwise be written to
- * the swap file. gxchars also drops what it read from a freed block.
+ * pages this free gave back (FFXI_WII_DISCARD, 1 by default). They would
+ * otherwise be written to the swap file. gxchars also drops what it read from
+ * a freed block.
  */
 #if defined(FFXI_HOOK_HEAP_FREE) && defined(FFXI_HOOK_HEAP_FREED)
 extern GuestFn rt_hook_heap_free, rt_hook_heap_freed;
 /* 0 when no free is under way on this thread */
 static RT_TLS uint32_t t_free_block, t_free_gave_end;
+static int g_discards; /* FFXI_WII_DISCARD is not off */
 
 /* [esp + 4] is the block's header. */
 static void heap_free(Guest *g)
@@ -691,8 +787,11 @@ static void heap_free(Guest *g)
 	/* The heap's last block has no known end: all above it. */
 	if ((next > b || !next) && gxchars_on())
 		gxchars_freed(b, next ? next : 0xFFFFFFFFu);
+#ifdef HAVE_HEAP_LIVE
+	heap_live_freed(b);
+#endif
 	t_free_block = b;
-	t_free_gave_end = freed_gave_end(next, next ? rd32(next + 4u) : 1u);
+	t_free_gave_end = freed_gave_end(next, next ? mcbfast_used(next) : 1u);
 }
 
 static void heap_freed(Guest *g)
@@ -704,6 +803,11 @@ static void heap_freed(Guest *g)
 		return;
 	m_next = rd32(m + 8u);
 	if (!freed_merged_ok(m, rd32(m + 4u), m_next, b))
+		return;
+#ifdef HAVE_HEAP_LIVE
+	big_freed(m, m_next);
+#endif
+	if (!g_discards)
 		return;
 	xi_mmu_freed(m + FREED_HEADER, m_next, b, t_free_gave_end);
 }
@@ -720,13 +824,10 @@ static void setup_heap_free(void)
 			"their pages counted, kept, first loads checked (FFXI_WII_DISCARD=check)" :
 			"kept (FFXI_WII_DISCARD=1 discards, count or check measure)";
 
-	if (mode != XI_MMU_DISCARD_OFF) {
-		RT_HOOK(heap_free, RT_ORDER_NORMAL, heap_free);
-		RT_HOOK(heap_freed, RT_ORDER_NORMAL, heap_freed);
-	} else if (gxchars_on()) {
-		RT_HOOK(heap_free, RT_ORDER_NORMAL,
-			heap_free); /* gxchars' cache alone */
-	}
+	g_discards = mode != XI_MMU_DISCARD_OFF;
+	/* Set with it off too, for gxchars' cache and the live counts. */
+	RT_HOOK(heap_free, RT_ORDER_NORMAL, heap_free);
+	RT_HOOK(heap_freed, RT_ORDER_NORMAL, heap_freed);
 	fprintf(stderr, "[ps2] freed heap blocks: %s\n", what);
 }
 #else
@@ -735,91 +836,6 @@ static void setup_heap_free(void)
 	fprintf(stderr,
 		"[ps2] build %s has no heap_free and heap_freed hooks: FFXI_WII_DISCARD does nothing\n",
 		FFXI_BUILD);
-}
-#endif
-
-/*
- * heap_spill: the PS2's EmergencyCreateMcb, its second step. When the Data
- * heap has no free block big enough, the PS2 takes one from the Elem heap.
- * The PC client reports 0x7d2 instead, and its cache then waits for ever
- * when nothing can be freed (a 7.4 MB zone load in a full 28 MB heap).
- *
- * The game's two block makers are wrapped: mcb_upper (kind 1) and
- * mcb_lower (kind 0 and every other heap). Their arguments are (0x20, the
- * heap's first block, its last block, compacting). The size asked sits in
- * FFXI_MCB_ASK, which the maker adds and clears. A block may live in any
- * heap: the game frees it by its neighbours alone, and the zone-change
- * visitor walks every heap. Compaction moves blocks inside one heap and is
- * left alone. Elem into Data is not taken: the effects' allocator has its
- * own fallback. FFXI_HEAP_SPILL=0 turns it off.
- */
-#if defined(FFXI_WRAP_MCB_UPPER) && defined(FFXI_WRAP_MCB_LOWER) && \
-	defined(FFXI_MCB_ASK) && defined(FFXI_HEAP_RANGES)
-extern GuestFn rt_wrap_mcb_upper, rt_wrap_mcb_lower;
-extern const GuestFn rt_orig_mcb_upper, rt_orig_mcb_lower;
-static uint32_t g_spilled, g_spill_failed;
-
-static void heap_spill(Guest *g, GuestFn *slot, GuestFn orig, GuestFn self,
-		       uint32_t fn)
-{
-	uint32_t ask = rd32(FFXI_MCB_ASK), a[4];
-	unsigned int i;
-
-	for (i = 0; i < 4; i++)
-		a[i] = rt_arg(g, i);
-	rt_wrap_next(slot, orig, self, g);
-	if (g->eax || a[3] || a[1] != rd32(FFXI_HEAP_RANGES))
-		return;
-	/* This call comes back through the wrap, which leaves Elem alone. */
-	wr32(FFXI_MCB_ASK, ask);
-	a[1] = rd32(FFXI_HEAP_RANGES + 8u);
-	a[2] = rd32(FFXI_HEAP_RANGES + 12u);
-	g->eax = guest_call(fn, 4, a);
-	if (g->eax)
-		g_spilled++;
-	else
-		g_spill_failed++;
-	if (g_spilled + g_spill_failed <= 20)
-		fprintf(stderr,
-			"[ps2] the Data heap had no room for %.2f MB: %s (%u to the Elem heap, %u found no room)\n",
-			(ask + a[0]) / 1048576.0,
-			g->eax ? "taken from the Elem heap" :
-				 "the Elem heap had none either",
-			g_spilled, g_spill_failed);
-}
-
-static void mcb_upper_spill(Guest *g)
-{
-	heap_spill(g, &rt_wrap_mcb_upper, rt_orig_mcb_upper, mcb_upper_spill,
-		   FFXI_WRAP_MCB_UPPER);
-}
-
-static void mcb_lower_spill(Guest *g)
-{
-	heap_spill(g, &rt_wrap_mcb_lower, rt_orig_mcb_lower, mcb_lower_spill,
-		   FFXI_WRAP_MCB_LOWER);
-}
-
-static void setup_heap_spill(int capped)
-{
-	const char *e = getenv("FFXI_HEAP_SPILL");
-	int on = e && *e ? strcmp(e, "0") != 0 : capped;
-
-	if (!on)
-		return;
-	RT_WRAP(mcb_upper, RT_ORDER_NORMAL, mcb_upper_spill);
-	RT_WRAP(mcb_lower, RT_ORDER_NORMAL, mcb_lower_spill);
-	fprintf(stderr,
-		"[ps2] a Data block with no room goes to the Elem heap, as on the PS2 (FFXI_HEAP_SPILL=0 off)\n");
-}
-#else
-static void setup_heap_spill(int capped)
-{
-	(void)capped;
-	if (getenv("FFXI_HEAP_SPILL"))
-		fprintf(stderr,
-			"[ps2] build %s has no mcb_upper and mcb_lower wraps: FFXI_HEAP_SPILL does nothing\n",
-			FFXI_BUILD);
 }
 #endif
 
@@ -833,9 +849,13 @@ static void setup_heap_spill(int capped)
  *
  * The visit may free the visited block itself, merged into a free
  * neighbour; the game then reads its next header from a header that is no
- * longer one, and reads 0 where the discard zeroed its page.
+ * longer one, and reads 0 where the discard zeroed its page. When only its
+ * page's first part went, it still names the block after it, which the merge
+ * may have taken too: that one is passed over as free, and its link reads 0.
  * mcb_visit_next, after that load, then walks the heap from its start to the
- * first live block above the visited one.
+ * first block above the header read. When that walk breaks too, the visit of
+ * this heap ends there: its last blocks miss this zone change's visit, where
+ * a 0 would crash the game at once.
  *
  *   FFXI_MCB_VISIT=1  the first dword fix; 2 also the walk; 0 off.
  *                     Unset: 2 where the pager discards (on or check).
@@ -858,7 +878,8 @@ static uint64_t g_visit_last_ms;
 /* g_visit_fix: 0 off, 1 the first dword, 2 and the next block */
 static int g_visit_fix, g_visit_log;
 static uint32_t g_visit_next0, g_visit_next_fixed, g_visit_next_lost;
-static RT_TLS uint32_t t_visit_cur, t_visit_armed;
+/* the header the walk is at, for its next link */
+static RT_TLS uint32_t t_visit_at;
 
 static void visit_log_dump(const char *why)
 {
@@ -871,7 +892,7 @@ static void visit_log_dump(const char *why)
 		g_visit_bit0);
 	if (g_visit_next0)
 		fprintf(stderr,
-			"[visit] %u visited blocks whose next block read as 0 afterwards: %u recovered, %u not\n",
+			"[visit] %u times the next block read as 0: %u recovered, %u not\n",
 			g_visit_next0, g_visit_next_fixed, g_visit_next_lost);
 	g_visit_next0 = 0;
 	g_visit_next_fixed = 0;
@@ -918,8 +939,7 @@ static void mcb_visit(Guest *g)
 	uint32_t code = g->edi >= 0x01000000u ? rd32(g->edi) : 0xFFFFFFFFu;
 	int in_rdata = vt >= FFXI_IMAGE_RDATA && vt < FFXI_IMAGE_DATA;
 
-	t_visit_cur = g->esi;
-	t_visit_armed = 1;
+	t_visit_at = g->esi;
 	++g_visit_total;
 	if (g_visit_log)
 		visit_census(blk, vt, code, in_rdata);
@@ -944,34 +964,46 @@ static void mcb_visit(Guest *g)
 	}
 }
 
-/* ebp is the end of the heap being walked. */
+/* The walk of this heap ends: its last blocks miss this visit. */
+static void visit_lost(Guest *g, uint32_t cur)
+{
+	g->esi = g->ebp;
+	if (++g_visit_next_lost <= 5)
+		fprintf(stderr,
+			"[ps2] the zone change's heap walk lost its place near block %08x: the rest of that heap skipped\n",
+			cur);
+}
+
+/*
+ * ebp is the end of the heap being walked. The walk goes on above the header
+ * whose link read as 0, never at it, so it cannot loop.
+ */
 static void mcb_visit_next(Guest *g)
 {
-	uint32_t start = 0, cur = t_visit_cur, h;
+	uint32_t start = 0, at = t_visit_at, h;
 
-	if (!t_visit_armed)
-		return;
-	t_visit_armed = 0;
-	if (g->esi)
-		return;
-	++g_visit_next0;
-	if (g_visit_fix < 2)
-		return;
-	for (uint32_t k = 0; k < 6 && !start; ++k)
-		if (rd32(FFXI_HEAP_RANGES + 8u * k + 4u) == g->ebp)
-			start = rd32(FFXI_HEAP_RANGES + 8u * k);
-	h = start;
-	for (uint32_t steps = 0; h && h <= cur && steps < 4000000u; ++steps) {
-		uint32_t next = rd32(h + 8u);
+	if (!g->esi) {
+		++g_visit_next0;
+		if (g_visit_fix < 2)
+			return;
+		for (uint32_t k = 0; k < 6 && !start; ++k)
+			if (rd32(FFXI_HEAP_RANGES + 8u * k + 4u) == g->ebp)
+				start = rd32(FFXI_HEAP_RANGES + 8u * k);
+		h = start;
+		for (uint32_t steps = 0; h && h <= at && steps < 4000000u;
+		     ++steps) {
+			uint32_t next = rd32(h + 8u);
 
-		h = next > h ? next : 0u;
+			h = next > h ? next : 0u;
+		}
+		if (h && h <= g->ebp) {
+			g->esi = h;
+			++g_visit_next_fixed;
+		} else {
+			visit_lost(g, at);
+		}
 	}
-	if (h && h <= g->ebp) {
-		g->esi = h;
-		++g_visit_next_fixed;
-	} else {
-		++g_visit_next_lost;
-	}
+	t_visit_at = g->esi;
 }
 
 static void visit_log_atexit(void)
@@ -1115,7 +1147,13 @@ static void setup_ps2_heap(void)
 			FFXI_BUILD);
 #endif
 	setup_heap_free();
+	/* Behind the spill's wraps, and before the game makes its heaps. */
+	setup_mcbfast();
+	setup_resfast();
+	setup_genfast();
 	setup_heap_spill(capped);
+	ps2load_setup();
+	zone_text_setup();
 	setup_mcb_visit();
 #ifdef HAVE_HEAP_LOG
 	{

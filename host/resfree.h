@@ -8,7 +8,7 @@
  * next frame each noted handle is looked at again. The game's own
  * destroy-if-unreferenced runs only if all of this still holds: the handle
  * names the same resource, it is a root, its count word is 0 (bit 15 clear,
- * so not loading), it is not locked, and it has been at 0 for the grace. An
+ * so used once), it is not locked, and it has been at 0 for the grace. An
  * AddRef in between drops it from the queue.
  */
 #ifndef RESFREE_H
@@ -24,7 +24,7 @@ enum {
 	RF_REFUSED, /* the game's destroy ran and kept the resource */
 	RF_REVIVED, /* its count is above 0 again */
 	RF_LOCKED, /* the lock bit (+0x1a bit 2) is set */
-	RF_LOADING, /* bit 15 of the count word: a file in load */
+	RF_LOADING, /* bit 15 of the count word: not used yet */
 	RF_STALE, /* the handle names another resource, or none */
 	RF_NOTROOT, /* a parent was set since: only roots are destroyed */
 	RF_BUSY, /* kept for later: loads in flight (FFXI_PS2_RESFREE_BUSY) */
